@@ -21,11 +21,15 @@ add_library(MDRelocator STATIC
     include/mdreloc/PeParser.h
     include/mdreloc/PeTypes.h
     include/mdreloc/RelocationTypes.h
+    include/mdreloc/SymbolRelocator.h
+    include/mdreloc/SymbolStorage.h
     include/mdreloc/SymbolTypes.h
     src/Disassembler.cpp
     src/PatternScanner.cpp
     src/PeParser.cpp
     src/RelocationTypes.cpp
+    src/SymbolRelocator.cpp
+    src/SymbolStorage.cpp
 )
 
 add_library(MDRelocator::MDRelocator ALIAS MDRelocator)
