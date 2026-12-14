@@ -1,0 +1,25 @@
+#pragma once
+
+#include <string>
+
+#include "mdreloc/PeTypes.h"
+
+namespace mdreloc
+{
+
+class IMemorySource;
+
+class PeParser
+{
+   public:
+    [[nodiscard]] static ParsedModuleInfo ParseFromMemory(
+        const IMemorySource& memory, Address baseAddress, std::string name,
+        std::string fullPath, bool isSystem, bool parseImports = true
+    );
+
+    static bool PopulateImports(
+        const IMemorySource& memory, ParsedModuleInfo& module
+    );
+};
+
+}  // namespace mdreloc

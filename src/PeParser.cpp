@@ -1,0 +1,962 @@
+#include "mdreloc/PeParser.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <span>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "mdreloc/IMemorySource.h"
+
+namespace mdreloc
+{
+namespace
+{
+
+constexpr std::uint32_t kMaxPeHeaderOffset = 0x10000u;
+constexpr std::uint32_t kHeaderProbeSize = 0x1000u;
+constexpr std::uint16_t kMaxSectionCount = 96u;
+constexpr std::uint32_t kMaxExportCount = 65536u;
+constexpr std::uint32_t kMaxImportDescriptors = 512u;
+constexpr std::uint32_t kMaxThunksPerDll = 16384u;
+constexpr std::size_t kThunkBatchCount = 256u;
+constexpr std::size_t kMaxSymbolNameLen = 256u;
+
+template <typename T>
+[[nodiscard]] bool ReadMemoryStructDirect(
+    const IMemorySource& memory, Address va, T& out
+)
+{
+    const auto buf = memory.ReadMemory(va, sizeof(T));
+    if (buf.size() < sizeof(T))
+    {
+        return false;
+    }
+    std::memcpy(&out, buf.data(), sizeof(T));
+    return true;
+}
+
+class MemoryPeReader
+{
+   public:
+    static constexpr std::uint32_t kChunkSize = 0x8000u;
+
+    MemoryPeReader(
+        const IMemorySource& memory, Address baseAddress,
+        std::uint32_t sizeOfImage
+    ) noexcept
+        : memory_(memory)
+        , baseAddress_(baseAddress)
+        , sizeOfImage_(sizeOfImage)
+    {
+    }
+
+    [[nodiscard]] Address BaseAddress() const noexcept { return baseAddress_; }
+
+    [[nodiscard]] std::uint32_t SizeOfImage() const noexcept
+    {
+        return sizeOfImage_;
+    }
+
+    [[nodiscard]] bool ReadBytes(
+        Address rva, std::size_t byteCount, std::vector<std::byte>& outScratch,
+        std::span<const std::byte>& outView
+    )
+    {
+        outView = {};
+        if (byteCount == 0 || rva >= sizeOfImage_ ||
+            byteCount > static_cast<std::size_t>(sizeOfImage_ - rva))
+        {
+            return false;
+        }
+
+        const std::uint32_t chunkIdx = rva / kChunkSize;
+        const std::uint32_t chunkStart = chunkIdx * kChunkSize;
+        const std::size_t offset = static_cast<std::size_t>(rva - chunkStart);
+
+        const auto& chunk = GetOrLoadChunk(chunkIdx);
+        if (offset <= chunk.size() && chunk.size() - offset >= byteCount)
+        {
+            outView =
+                std::span<const std::byte>(chunk).subspan(offset, byteCount);
+            return true;
+        }
+
+        outScratch = memory_.ReadMemory(baseAddress_ + rva, byteCount);
+        if (outScratch.size() < byteCount)
+        {
+            return false;
+        }
+        outView = outScratch;
+        return true;
+    }
+
+    template <typename T>
+    [[nodiscard]] bool ReadStruct(Address rva, T& out)
+    {
+        std::vector<std::byte> scratch;
+        std::span<const std::byte> view;
+        if (!ReadBytes(rva, sizeof(T), scratch, view))
+        {
+            return false;
+        }
+        std::memcpy(&out, view.data(), sizeof(T));
+        return true;
+    }
+
+    [[nodiscard]] std::string ReadAscii(Address rva)
+    {
+        if (rva == 0 || rva >= sizeOfImage_)
+        {
+            return {};
+        }
+
+        const std::size_t maxReadable = std::min<std::size_t>(
+            kMaxSymbolNameLen, static_cast<std::size_t>(sizeOfImage_ - rva)
+        );
+        if (maxReadable == 0)
+        {
+            return {};
+        }
+
+        const std::uint32_t chunkIdx = rva / kChunkSize;
+        const std::uint32_t chunkStart = chunkIdx * kChunkSize;
+        const std::size_t offset = static_cast<std::size_t>(rva - chunkStart);
+        const auto& chunk = GetOrLoadChunk(chunkIdx);
+
+        if (offset < chunk.size())
+        {
+            const std::size_t avail =
+                std::min(maxReadable, chunk.size() - offset);
+            const auto* raw =
+                reinterpret_cast<const char*>(chunk.data() + offset);
+            if (const void* nul = std::memchr(raw, '\0', avail))
+            {
+                return std::string(raw, static_cast<const char*>(nul));
+            }
+            if (avail == maxReadable)
+            {
+                return std::string(raw, avail);
+            }
+        }
+
+        const auto buf = memory_.ReadMemory(baseAddress_ + rva, maxReadable);
+        if (buf.empty())
+        {
+            return {};
+        }
+        const auto* raw = reinterpret_cast<const char*>(buf.data());
+        const void* nul = std::memchr(raw, '\0', buf.size());
+        const std::size_t len =
+            nul ? static_cast<std::size_t>(static_cast<const char*>(nul) - raw)
+                : buf.size();
+        return std::string(raw, len);
+    }
+
+    [[nodiscard]] bool ReadHintAndName(
+        Address rva, std::uint16_t& outHint, std::string& outName
+    )
+    {
+        outHint = 0;
+        outName.clear();
+        if (rva == 0 || rva >= sizeOfImage_)
+        {
+            return false;
+        }
+
+        const std::size_t maxBytes = std::min<std::size_t>(
+            sizeof(std::uint16_t) + kMaxSymbolNameLen,
+            static_cast<std::size_t>(sizeOfImage_ - rva)
+        );
+        if (maxBytes <= sizeof(std::uint16_t))
+        {
+            return false;
+        }
+
+        const std::uint32_t chunkIdx = rva / kChunkSize;
+        const std::uint32_t chunkStart = chunkIdx * kChunkSize;
+        const std::size_t offset = static_cast<std::size_t>(rva - chunkStart);
+        const auto& chunk = GetOrLoadChunk(chunkIdx);
+
+        if (offset + sizeof(std::uint16_t) < chunk.size())
+        {
+            const std::size_t avail = std::min(maxBytes, chunk.size() - offset);
+            const std::size_t nameAvail = avail - sizeof(std::uint16_t);
+            const auto* raw = reinterpret_cast<const char*>(
+                chunk.data() + offset + sizeof(std::uint16_t)
+            );
+            const void* nul = std::memchr(raw, '\0', nameAvail);
+            if (nul != nullptr || avail == maxBytes)
+            {
+                std::memcpy(&outHint, chunk.data() + offset, sizeof(outHint));
+                const std::size_t len =
+                    nul ? static_cast<std::size_t>(
+                              static_cast<const char*>(nul) - raw
+                          )
+                        : nameAvail;
+                outName.assign(raw, len);
+                return !outName.empty();
+            }
+        }
+
+        const auto buf = memory_.ReadMemory(baseAddress_ + rva, maxBytes);
+        if (buf.size() <= sizeof(std::uint16_t))
+        {
+            return false;
+        }
+
+        std::memcpy(&outHint, buf.data(), sizeof(outHint));
+        const auto* raw =
+            reinterpret_cast<const char*>(buf.data() + sizeof(std::uint16_t));
+        const std::size_t nameAvail = buf.size() - sizeof(std::uint16_t);
+        const void* nul = std::memchr(raw, '\0', nameAvail);
+        const std::size_t len =
+            nul ? static_cast<std::size_t>(static_cast<const char*>(nul) - raw)
+                : nameAvail;
+        outName.assign(raw, len);
+        return !outName.empty();
+    }
+
+   private:
+    [[nodiscard]] const std::vector<std::byte>& GetOrLoadChunk(
+        std::uint32_t chunkIdx
+    )
+    {
+        if (const auto it = chunks_.find(chunkIdx); it != chunks_.end())
+        {
+            return it->second;
+        }
+
+        const Address chunkStart = chunkIdx * kChunkSize;
+        const std::size_t toRead =
+            (chunkStart < sizeOfImage_)
+                ? std::min<std::size_t>(kChunkSize, sizeOfImage_ - chunkStart)
+                : 0u;
+        std::vector<std::byte> buf;
+        if (toRead > 0)
+        {
+            buf = memory_.ReadMemory(baseAddress_ + chunkStart, toRead);
+        }
+        auto [inserted, ok] = chunks_.emplace(chunkIdx, std::move(buf));
+        (void)ok;
+        return inserted->second;
+    }
+
+    const IMemorySource& memory_;
+    Address baseAddress_{0};
+    std::uint32_t sizeOfImage_{0};
+    std::unordered_map<std::uint32_t, std::vector<std::byte>> chunks_;
+};
+
+[[nodiscard]] bool ReadPeNtHeaders(
+    const IMemorySource& memory, Address baseAddress,
+    std::vector<std::byte>& outHeaderBuf, Address& outNtOffset,
+    IMAGE_NT_HEADERS32& outNt
+)
+{
+    outHeaderBuf = memory.ReadMemory(baseAddress, kHeaderProbeSize);
+
+    IMAGE_DOS_HEADER dos{};
+    if (outHeaderBuf.size() >= sizeof(IMAGE_DOS_HEADER))
+    {
+        std::memcpy(&dos, outHeaderBuf.data(), sizeof(dos));
+    }
+    else if (!ReadMemoryStructDirect(memory, baseAddress, dos))
+    {
+        return false;
+    }
+
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+        static_cast<std::uint32_t>(dos.e_lfanew) > kMaxPeHeaderOffset)
+    {
+        return false;
+    }
+
+    outNtOffset = static_cast<Address>(dos.e_lfanew);
+    if (outNtOffset <= outHeaderBuf.size() &&
+        outHeaderBuf.size() - outNtOffset >= sizeof(IMAGE_NT_HEADERS32))
+    {
+        std::memcpy(&outNt, outHeaderBuf.data() + outNtOffset, sizeof(outNt));
+    }
+    else if (!ReadMemoryStructDirect(memory, baseAddress + outNtOffset, outNt))
+    {
+        return false;
+    }
+
+    if (outNt.Signature != IMAGE_NT_SIGNATURE ||
+        outNt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+    {
+        return false;
+    }
+
+    return outNt.OptionalHeader.SizeOfImage != 0;
+}
+
+void ParseSections(
+    const IMemorySource& memory, Address baseAddress,
+    std::span<const std::byte> headerBuf, Address secTableRva,
+    std::uint16_t numSections, std::vector<PeSectionInfo>& outSections
+)
+{
+    const std::uint16_t count = std::min(numSections, kMaxSectionCount);
+    if (count == 0)
+    {
+        return;
+    }
+
+    const std::size_t bytesNeeded =
+        static_cast<std::size_t>(count) * sizeof(IMAGE_SECTION_HEADER);
+    std::vector<std::byte> fallbackBuf;
+    std::span<const std::byte> rawSpan;
+
+    if (secTableRva <= headerBuf.size() &&
+        headerBuf.size() - secTableRva >= bytesNeeded)
+    {
+        rawSpan = headerBuf.subspan(secTableRva, bytesNeeded);
+    }
+    else
+    {
+        fallbackBuf = memory.ReadMemory(baseAddress + secTableRva, bytesNeeded);
+        rawSpan = fallbackBuf;
+    }
+
+    const std::size_t actualCount =
+        rawSpan.size() / sizeof(IMAGE_SECTION_HEADER);
+    outSections.reserve(actualCount);
+
+    for (std::size_t i = 0; i < actualCount; ++i)
+    {
+        IMAGE_SECTION_HEADER hdr{};
+        std::memcpy(
+            &hdr, rawSpan.data() + i * sizeof(IMAGE_SECTION_HEADER), sizeof(hdr)
+        );
+
+        const auto* rawName = reinterpret_cast<const char*>(hdr.Name);
+        const void* nul = std::memchr(rawName, '\0', IMAGE_SIZEOF_SHORT_NAME);
+        const std::size_t nameLen =
+            nul ? static_cast<std::size_t>(
+                      static_cast<const char*>(nul) - rawName
+                  )
+                : IMAGE_SIZEOF_SHORT_NAME;
+
+        const std::uint32_t chars = hdr.Characteristics;
+        const bool isExec = (chars & IMAGE_SCN_MEM_EXECUTE) != 0;
+        const bool isCode = isExec || ((chars & IMAGE_SCN_CNT_CODE) != 0);
+        const std::uint32_t vSize = (hdr.Misc.VirtualSize != 0)
+                                        ? hdr.Misc.VirtualSize
+                                        : hdr.SizeOfRawData;
+
+        outSections.push_back(
+            PeSectionInfo{
+                .name = std::string(rawName, nameLen),
+                .startRva = hdr.VirtualAddress,
+                .startVa = baseAddress + hdr.VirtualAddress,
+                .virtualSize = vSize,
+                .rawSize = hdr.SizeOfRawData,
+                .characteristics = chars,
+                .isCode = isCode,
+                .isExecutable = isExec,
+                .isReadable = (chars & IMAGE_SCN_MEM_READ) != 0,
+                .isWritable = (chars & IMAGE_SCN_MEM_WRITE) != 0
+            }
+        );
+    }
+}
+
+void ParseExports(
+    MemoryPeReader& reader, const IMAGE_DATA_DIRECTORY& dir,
+    ParsedModuleInfo& outMod
+)
+{
+    const Address baseAddress = reader.BaseAddress();
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+        dir.VirtualAddress >= sizeOfImage)
+    {
+        return;
+    }
+
+    IMAGE_EXPORT_DIRECTORY expDir{};
+    if (!reader.ReadStruct(dir.VirtualAddress, expDir))
+    {
+        return;
+    }
+
+    if (expDir.Name != 0)
+    {
+        outMod.internalPeName = reader.ReadAscii(expDir.Name);
+        if ((outMod.name.empty() || outMod.name == "<unknown.dll>") &&
+            !outMod.internalPeName.empty())
+        {
+            outMod.name = outMod.internalPeName;
+        }
+    }
+
+    const std::uint32_t numFuncs =
+        std::min<std::uint32_t>(expDir.NumberOfFunctions, kMaxExportCount);
+    if (numFuncs == 0 || expDir.AddressOfFunctions == 0 ||
+        expDir.AddressOfFunctions >= sizeOfImage)
+    {
+        return;
+    }
+
+    std::vector<std::byte> funcsScratch;
+    std::span<const std::byte> funcsView;
+    if (!reader.ReadBytes(
+            expDir.AddressOfFunctions,
+            static_cast<std::size_t>(numFuncs) * sizeof(std::uint32_t),
+            funcsScratch, funcsView
+        ))
+    {
+        return;
+    }
+
+    std::vector<std::string> namesByFuncIndex(numFuncs);
+    const std::uint32_t numNames =
+        std::min<std::uint32_t>(expDir.NumberOfNames, kMaxExportCount);
+    if (numNames > 0 && expDir.AddressOfNames != 0 &&
+        expDir.AddressOfNameOrdinals != 0)
+    {
+        std::vector<std::byte> namesScratch;
+        std::span<const std::byte> namesView;
+        std::vector<std::byte> ordsScratch;
+        std::span<const std::byte> ordsView;
+
+        const bool gotNames = reader.ReadBytes(
+            expDir.AddressOfNames,
+            static_cast<std::size_t>(numNames) * sizeof(std::uint32_t),
+            namesScratch, namesView
+        );
+        const bool gotOrds = reader.ReadBytes(
+            expDir.AddressOfNameOrdinals,
+            static_cast<std::size_t>(numNames) * sizeof(std::uint16_t),
+            ordsScratch, ordsView
+        );
+
+        if (gotNames && gotOrds)
+        {
+            for (std::uint32_t i = 0; i < numNames; ++i)
+            {
+                std::uint32_t nameRva = 0;
+                std::uint16_t ordIdx = 0;
+                std::memcpy(
+                    &nameRva, namesView.data() + i * sizeof(std::uint32_t),
+                    sizeof(nameRva)
+                );
+                std::memcpy(
+                    &ordIdx, ordsView.data() + i * sizeof(std::uint16_t),
+                    sizeof(ordIdx)
+                );
+                if (ordIdx >= numFuncs || !namesByFuncIndex[ordIdx].empty())
+                {
+                    continue;
+                }
+                namesByFuncIndex[ordIdx] = reader.ReadAscii(nameRva);
+            }
+        }
+    }
+
+    const Address expEndRva = dir.VirtualAddress + dir.Size;
+    outMod.exports.reserve(numFuncs);
+
+    for (std::uint32_t idx = 0; idx < numFuncs; ++idx)
+    {
+        std::uint32_t funcRva = 0;
+        std::memcpy(
+            &funcRva, funcsView.data() + idx * sizeof(std::uint32_t),
+            sizeof(funcRva)
+        );
+        if (funcRva == 0)
+        {
+            continue;
+        }
+
+        const auto ordinal = static_cast<std::uint16_t>(expDir.Base + idx);
+        const bool hasName = !namesByFuncIndex[idx].empty();
+        const bool isForwarded =
+            (funcRva >= dir.VirtualAddress && funcRva < expEndRva);
+
+        std::string forwarder;
+        if (isForwarded)
+        {
+            forwarder = reader.ReadAscii(funcRva);
+        }
+
+        outMod.exports.push_back(
+            PeExportEntry{
+                .name = hasName ? std::move(namesByFuncIndex[idx])
+                                : std::format("#{}", ordinal),
+                .forwarderName = std::move(forwarder),
+                .ordinal = ordinal,
+                .rva = funcRva,
+                .va = isForwarded ? 0u : (baseAddress + funcRva),
+                .hasName = hasName,
+                .isForwarded = isForwarded
+            }
+        );
+    }
+}
+
+void ParseThunkChain(
+    MemoryPeReader& reader, const std::string& dllName, Address iatRva,
+    Address intRva, bool isDelayLoad, std::vector<PeImportEntry>& outImports
+)
+{
+    const Address baseAddress = reader.BaseAddress();
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    if (iatRva == 0 || iatRva >= sizeOfImage)
+    {
+        return;
+    }
+
+    const bool hasInt = (intRva != 0 && intRva < sizeOfImage);
+    std::uint32_t index = 0;
+    std::vector<std::byte> iatScratch;
+    std::vector<std::byte> intScratch;
+
+    while (index < kMaxThunksPerDll)
+    {
+        const Address curIatRva =
+            iatRva + index * static_cast<Address>(sizeof(IMAGE_THUNK_DATA32));
+        if (curIatRva >= sizeOfImage)
+        {
+            break;
+        }
+
+        const std::size_t iatAvailSlots =
+            static_cast<std::size_t>(sizeOfImage - curIatRva) /
+            sizeof(IMAGE_THUNK_DATA32);
+        const std::size_t batchCount =
+            std::min(kThunkBatchCount, iatAvailSlots);
+        if (batchCount == 0)
+        {
+            break;
+        }
+
+        std::span<const std::byte> iatView;
+        if (!reader.ReadBytes(
+                curIatRva, batchCount * sizeof(IMAGE_THUNK_DATA32), iatScratch,
+                iatView
+            ))
+        {
+            break;
+        }
+        const std::size_t readIatCount =
+            iatView.size() / sizeof(IMAGE_THUNK_DATA32);
+        if (readIatCount == 0)
+        {
+            break;
+        }
+
+        std::span<const std::byte> intView;
+        std::size_t readIntCount = 0;
+        if (hasInt)
+        {
+            const Address curIntRva =
+                intRva +
+                index * static_cast<Address>(sizeof(IMAGE_THUNK_DATA32));
+            if (curIntRva < sizeOfImage)
+            {
+                const std::size_t intAvail =
+                    static_cast<std::size_t>(sizeOfImage - curIntRva) /
+                    sizeof(IMAGE_THUNK_DATA32);
+                const std::size_t intReadCount =
+                    std::min(readIatCount, intAvail);
+                if (intReadCount > 0 &&
+                    reader.ReadBytes(
+                        curIntRva, intReadCount * sizeof(IMAGE_THUNK_DATA32),
+                        intScratch, intView
+                    ))
+                {
+                    readIntCount = intView.size() / sizeof(IMAGE_THUNK_DATA32);
+                }
+            }
+        }
+
+        bool reachedTerminator = false;
+        for (std::size_t i = 0; i < readIatCount; ++i)
+        {
+            IMAGE_THUNK_DATA32 iatThunk{};
+            std::memcpy(
+                &iatThunk, iatView.data() + i * sizeof(IMAGE_THUNK_DATA32),
+                sizeof(iatThunk)
+            );
+
+            IMAGE_THUNK_DATA32 intThunk{};
+            const bool haveIntItem = (i < readIntCount);
+            if (haveIntItem)
+            {
+                std::memcpy(
+                    &intThunk, intView.data() + i * sizeof(IMAGE_THUNK_DATA32),
+                    sizeof(intThunk)
+                );
+            }
+
+            if (iatThunk.u1.Function == 0 &&
+                (!haveIntItem || intThunk.u1.AddressOfData == 0))
+            {
+                reachedTerminator = true;
+                break;
+            }
+            if (hasInt && haveIntItem && intThunk.u1.AddressOfData == 0)
+            {
+                reachedTerminator = true;
+                break;
+            }
+
+            const Address slotRva =
+                curIatRva +
+                static_cast<Address>(i * sizeof(IMAGE_THUNK_DATA32));
+            PeImportEntry entry;
+            entry.dllName = dllName;
+            entry.iatRva = slotRva;
+            entry.iatVa = baseAddress + slotRva;
+            entry.targetVa = static_cast<Address>(iatThunk.u1.Function);
+            entry.isDelayLoad = isDelayLoad;
+
+            if (haveIntItem && intThunk.u1.AddressOfData != 0)
+            {
+                if ((intThunk.u1.Ordinal & IMAGE_ORDINAL_FLAG32) != 0)
+                {
+                    entry.byOrdinal = true;
+                    entry.ordinal = static_cast<std::uint16_t>(
+                        intThunk.u1.Ordinal & 0xFFFFu
+                    );
+                    entry.functionName = std::format("#{}", entry.ordinal);
+                }
+                else
+                {
+                    (void)reader.ReadHintAndName(
+                        static_cast<Address>(intThunk.u1.AddressOfData),
+                        entry.hint, entry.functionName
+                    );
+                }
+            }
+
+            outImports.push_back(std::move(entry));
+        }
+
+        if (reachedTerminator || readIatCount < batchCount)
+        {
+            break;
+        }
+        index += static_cast<std::uint32_t>(readIatCount);
+    }
+}
+
+void ParseImports(
+    MemoryPeReader& reader, const IMAGE_DATA_DIRECTORY& dir,
+    std::vector<PeImportEntry>& outImports
+)
+{
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    if (dir.VirtualAddress == 0 || dir.VirtualAddress >= sizeOfImage)
+    {
+        return;
+    }
+
+    for (std::uint32_t idx = 0; idx < kMaxImportDescriptors; ++idx)
+    {
+        const Address descRva =
+            dir.VirtualAddress +
+            idx * static_cast<Address>(sizeof(IMAGE_IMPORT_DESCRIPTOR));
+        if (descRva >= sizeOfImage)
+        {
+            break;
+        }
+
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        if (!reader.ReadStruct(descRva, desc))
+        {
+            break;
+        }
+        if (desc.Name == 0 && desc.FirstThunk == 0 &&
+            desc.OriginalFirstThunk == 0)
+        {
+            break;
+        }
+
+        std::string dllName = reader.ReadAscii(desc.Name);
+        if (dllName.empty())
+        {
+            dllName = "<unknown.dll>";
+        }
+
+        ParseThunkChain(
+            reader, dllName, desc.FirstThunk, desc.OriginalFirstThunk, false,
+            outImports
+        );
+    }
+}
+
+[[nodiscard]] Address NormalizeDelayFieldToRva(
+    std::uint32_t rawValue, bool rvaBased, Address baseAddress,
+    Address preferredBase, std::uint32_t sizeOfImage
+) noexcept
+{
+    if (rawValue == 0)
+    {
+        return 0;
+    }
+    if (rvaBased)
+    {
+        return (rawValue < sizeOfImage) ? rawValue : 0u;
+    }
+    if (rawValue >= baseAddress && (rawValue - baseAddress) < sizeOfImage)
+    {
+        return rawValue - baseAddress;
+    }
+    if (rawValue >= preferredBase && (rawValue - preferredBase) < sizeOfImage)
+    {
+        return rawValue - preferredBase;
+    }
+    return 0u;
+}
+
+void ParseDelayImports(
+    MemoryPeReader& reader, Address preferredBase,
+    const IMAGE_DATA_DIRECTORY& dir, std::vector<PeImportEntry>& outImports
+)
+{
+    const Address baseAddress = reader.BaseAddress();
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    if (dir.VirtualAddress == 0 || dir.VirtualAddress >= sizeOfImage)
+    {
+        return;
+    }
+
+    for (std::uint32_t idx = 0; idx < kMaxImportDescriptors; ++idx)
+    {
+        const Address descRva =
+            dir.VirtualAddress +
+            idx * static_cast<Address>(sizeof(IMAGE_DELAYLOAD_DESCRIPTOR));
+        if (descRva >= sizeOfImage)
+        {
+            break;
+        }
+
+        IMAGE_DELAYLOAD_DESCRIPTOR desc{};
+        if (!reader.ReadStruct(descRva, desc))
+        {
+            break;
+        }
+        if (desc.DllNameRVA == 0 && desc.ImportAddressTableRVA == 0)
+        {
+            break;
+        }
+
+        const bool rvaBased = (desc.Attributes.AllAttributes & 1u) != 0;
+        const Address nameRva = NormalizeDelayFieldToRva(
+            desc.DllNameRVA, rvaBased, baseAddress, preferredBase, sizeOfImage
+        );
+        const Address iatRva = NormalizeDelayFieldToRva(
+            desc.ImportAddressTableRVA, rvaBased, baseAddress, preferredBase,
+            sizeOfImage
+        );
+        const Address intRva = NormalizeDelayFieldToRva(
+            desc.ImportNameTableRVA, rvaBased, baseAddress, preferredBase,
+            sizeOfImage
+        );
+
+        if (iatRva == 0)
+        {
+            continue;
+        }
+
+        std::string dllName = reader.ReadAscii(nameRva);
+        if (dllName.empty())
+        {
+            dllName = "<unknown.dll>";
+        }
+
+        ParseThunkChain(reader, dllName, iatRva, intRva, true, outImports);
+    }
+}
+
+void ParseAllImportDirs(
+    MemoryPeReader& reader, const IMAGE_NT_HEADERS32& nt,
+    std::uint32_t dirCount, std::vector<PeImportEntry>& outImports
+)
+{
+    if (IMAGE_DIRECTORY_ENTRY_IMPORT < dirCount)
+    {
+        ParseImports(
+            reader,
+            nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT],
+            outImports
+        );
+    }
+    if (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT < dirCount)
+    {
+        ParseDelayImports(
+            reader, nt.OptionalHeader.ImageBase,
+            nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT],
+            outImports
+        );
+    }
+}
+
+[[nodiscard]] std::uint64_t ComputeSectionLayoutHash(
+    std::span<const PeSectionInfo> sections
+) noexcept
+{
+    std::uint64_t hash = 14695981039346656037ULL;
+    auto mixBytes = [&](const void* ptr, std::size_t len) noexcept
+    {
+        const auto* raw = static_cast<const std::uint8_t*>(ptr);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            hash ^= raw[i];
+            hash *= 1099511628211ULL;
+        }
+    };
+    auto mixU32 = [&](std::uint32_t v) noexcept { mixBytes(&v, sizeof(v)); };
+
+    mixU32(static_cast<std::uint32_t>(sections.size()));
+    for (const auto& sec : sections)
+    {
+        mixU32(static_cast<std::uint32_t>(sec.name.size()));
+        mixBytes(sec.name.data(), sec.name.size());
+        mixU32(sec.startRva);
+        mixU32(sec.virtualSize);
+        mixU32(sec.rawSize);
+        mixU32(sec.characteristics);
+    }
+    return hash;
+}
+
+}  // namespace
+
+ParsedModuleInfo PeParser::ParseFromMemory(
+    const IMemorySource& memory, Address baseAddress, std::string name,
+    std::string fullPath, bool isSystem, bool parseImports
+)
+{
+    ParsedModuleInfo result;
+    result.baseAddress = baseAddress;
+    result.name = std::move(name);
+    result.fullPath = std::move(fullPath);
+    result.isSystem = isSystem;
+
+    if (baseAddress == 0)
+    {
+        return result;
+    }
+
+    std::vector<std::byte> headerBuf;
+    Address ntOffset = 0;
+    IMAGE_NT_HEADERS32 nt{};
+    if (!ReadPeNtHeaders(memory, baseAddress, headerBuf, ntOffset, nt))
+    {
+        return result;
+    }
+
+    const std::uint32_t sizeOfImage = nt.OptionalHeader.SizeOfImage;
+    result.size = sizeOfImage;
+    if (nt.OptionalHeader.AddressOfEntryPoint != 0 &&
+        nt.OptionalHeader.AddressOfEntryPoint < sizeOfImage)
+    {
+        result.entryPoint = baseAddress + nt.OptionalHeader.AddressOfEntryPoint;
+    }
+
+    const std::uint32_t dirCount = std::min<std::uint32_t>(
+        nt.OptionalHeader.NumberOfRvaAndSizes,
+        static_cast<std::uint32_t>(IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+    );
+
+    if (IMAGE_DIRECTORY_ENTRY_IAT < dirCount)
+    {
+        const auto& iatDir =
+            nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+        if (iatDir.VirtualAddress != 0 && iatDir.VirtualAddress < sizeOfImage)
+        {
+            result.iatDirStartRva = iatDir.VirtualAddress;
+            result.iatDirSize = iatDir.Size;
+        }
+    }
+
+    const Address secTableRva =
+        ntOffset +
+        static_cast<Address>(offsetof(IMAGE_NT_HEADERS32, OptionalHeader)) +
+        nt.FileHeader.SizeOfOptionalHeader;
+    ParseSections(
+        memory, baseAddress, headerBuf, secTableRva,
+        nt.FileHeader.NumberOfSections, result.sections
+    );
+
+    result.fingerprint.timeDateStamp = nt.FileHeader.TimeDateStamp;
+    result.fingerprint.sizeOfImage = sizeOfImage;
+    result.fingerprint.checkSum = nt.OptionalHeader.CheckSum;
+    result.fingerprint.entryPointRva = nt.OptionalHeader.AddressOfEntryPoint;
+    result.fingerprint.preferredImageBase = nt.OptionalHeader.ImageBase;
+    result.fingerprint.sectionLayoutHash =
+        ComputeSectionLayoutHash(result.sections);
+
+    MemoryPeReader reader(memory, baseAddress, sizeOfImage);
+
+    if (IMAGE_DIRECTORY_ENTRY_EXPORT < dirCount)
+    {
+        ParseExports(
+            reader,
+            nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT],
+            result
+        );
+    }
+
+    const bool hasImportDir =
+        (IMAGE_DIRECTORY_ENTRY_IMPORT < dirCount &&
+         nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+                 .VirtualAddress != 0) ||
+        (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT < dirCount &&
+         nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT]
+                 .VirtualAddress != 0);
+
+    if (parseImports || !hasImportDir)
+    {
+        ParseAllImportDirs(reader, nt, dirCount, result.imports);
+        result.importsParsed = true;
+    }
+
+    result.peParsed = true;
+    return result;
+}
+
+bool PeParser::PopulateImports(
+    const IMemorySource& memory, ParsedModuleInfo& module
+)
+{
+    if (module.baseAddress == 0)
+    {
+        return false;
+    }
+
+    std::vector<std::byte> headerBuf;
+    Address ntOffset = 0;
+    IMAGE_NT_HEADERS32 nt{};
+    if (!ReadPeNtHeaders(memory, module.baseAddress, headerBuf, ntOffset, nt))
+    {
+        return false;
+    }
+
+    const std::uint32_t dirCount = std::min<std::uint32_t>(
+        nt.OptionalHeader.NumberOfRvaAndSizes,
+        static_cast<std::uint32_t>(IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+    );
+
+    module.imports.clear();
+    MemoryPeReader reader(
+        memory, module.baseAddress, nt.OptionalHeader.SizeOfImage
+    );
+    ParseAllImportDirs(reader, nt, dirCount, module.imports);
+    module.importsParsed = true;
+    return true;
+}
+
+}  // namespace mdreloc
