@@ -113,6 +113,37 @@ ModuleCodeImage ModuleCodeImage::Capture(
         [](const ModuleMemorySlice& a, const ModuleMemorySlice& b)
         { return a.baseAddress < b.baseAddress; }
     );
+
+    if (image.slices_.size() > 1u)
+    {
+        std::vector<ModuleMemorySlice> merged;
+        merged.reserve(image.slices_.size());
+        for (auto& slice : image.slices_)
+        {
+            if (slice.bytes.empty())
+            {
+                continue;
+            }
+            if (!merged.empty())
+            {
+                ModuleMemorySlice& prev = merged.back();
+                const std::uint64_t prevEnd =
+                    static_cast<std::uint64_t>(prev.baseAddress) +
+                    prev.bytes.size();
+                if (prev.isExecutable == slice.isExecutable &&
+                    prevEnd == slice.baseAddress)
+                {
+                    prev.bytes.insert(
+                        prev.bytes.end(), slice.bytes.begin(), slice.bytes.end()
+                    );
+                    continue;
+                }
+            }
+            merged.push_back(std::move(slice));
+        }
+        image.slices_ = std::move(merged);
+    }
+
     return image;
 }
 
