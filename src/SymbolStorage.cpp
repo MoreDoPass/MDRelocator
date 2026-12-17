@@ -333,7 +333,6 @@ namespace
         {"sizeOfImage", fp.sizeOfImage},
         {"checkSum", fp.checkSum},
         {"entryPointRva", fp.entryPointRva},
-        {"preferredImageBase", fp.preferredImageBase},
         {"sectionLayoutHash", fp.sectionLayoutHash}
     };
 }
@@ -349,7 +348,6 @@ namespace
     fp.sizeOfImage = j.value("sizeOfImage", 0u);
     fp.checkSum = j.value("checkSum", 0u);
     fp.entryPointRva = j.value("entryPointRva", 0u);
-    fp.preferredImageBase = j.value("preferredImageBase", 0u);
     fp.sectionLayoutHash = j.value("sectionLayoutHash", std::uint64_t{0});
     return fp;
 }

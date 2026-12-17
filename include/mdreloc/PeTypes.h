@@ -55,7 +55,6 @@ struct ModuleFingerprint
     std::uint32_t sizeOfImage{0};
     std::uint32_t checkSum{0};
     std::uint32_t entryPointRva{0};
-    Address preferredImageBase{0};
     std::uint64_t sectionLayoutHash{0};
 
     [[nodiscard]] bool IsValid() const noexcept { return sizeOfImage != 0; }

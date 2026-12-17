@@ -895,7 +895,6 @@ ParsedModuleInfo PeParser::ParseFromMemory(
     result.fingerprint.sizeOfImage = sizeOfImage;
     result.fingerprint.checkSum = nt.OptionalHeader.CheckSum;
     result.fingerprint.entryPointRva = nt.OptionalHeader.AddressOfEntryPoint;
-    result.fingerprint.preferredImageBase = nt.OptionalHeader.ImageBase;
     result.fingerprint.sectionLayoutHash =
         ComputeSectionLayoutHash(result.sections);
 
