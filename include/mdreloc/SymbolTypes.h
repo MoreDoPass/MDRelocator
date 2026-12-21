@@ -43,8 +43,8 @@ struct TypeAnnotation
 struct SymbolEntry
 {
     std::string moduleName;
-    Address rva{0};
-    Address endRva{0};
+    Rva rva{0};
+    Rva endRva{0};
     Address address{0};
     Address endAddress{0};
     std::string name;

@@ -12,7 +12,7 @@ namespace mdreloc
 struct PeSectionInfo
 {
     std::string name;
-    Address startRva{0};
+    Rva startRva{0};
     Address startVa{0};
     std::uint32_t virtualSize{0};
     std::uint32_t rawSize{0};
@@ -30,7 +30,7 @@ struct PeImportEntry
     std::string resolvedTargetName;
     std::uint16_t ordinal{0};
     std::uint16_t hint{0};
-    Address iatRva{0};
+    Rva iatRva{0};
     Address iatVa{0};
     Address targetVa{0};
     bool byOrdinal{false};
@@ -43,7 +43,7 @@ struct PeExportEntry
     std::string name;
     std::string forwarderName;
     std::uint16_t ordinal{0};
-    Address rva{0};
+    Rva rva{0};
     Address va{0};
     bool hasName{false};
     bool isForwarded{false};
@@ -64,10 +64,11 @@ struct ModuleFingerprint
 
 struct ParsedModuleInfo
 {
+    Arch arch{Arch::Unknown};
     Address baseAddress{0};
     std::uint32_t size{0};
     Address entryPoint{0};
-    Address iatDirStartRva{0};
+    Rva iatDirStartRva{0};
     std::uint32_t iatDirSize{0};
     ModuleFingerprint fingerprint;
     std::string name;

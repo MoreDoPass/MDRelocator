@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 if(NOT DEFINED VCPKG_TARGET_TRIPLET)
-    set(VCPKG_TARGET_TRIPLET "x86-windows" CACHE STRING "Vcpkg target triplet")
+    set(VCPKG_TARGET_TRIPLET "x64-windows" CACHE STRING "Vcpkg target triplet")
 endif()
 
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)

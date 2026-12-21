@@ -43,7 +43,7 @@ struct SymbolLocator
     std::uint8_t operandOffset{0};
     std::uint8_t insnEndOffset{0};
     bool operandIsRelative{false};
-    Address parentFunctionRva{0};
+    Rva parentFunctionRva{0};
     std::string anchorText;
     std::uint32_t expectedXrefCount{0};
 };
@@ -59,15 +59,15 @@ enum class RelocationStatus : std::uint8_t
 
 struct RelocationItemReport
 {
-    Address oldRva{0};
-    Address newRva{0};
-    Address newEndRva{0};
+    Rva oldRva{0};
+    Rva newRva{0};
+    Rva newEndRva{0};
     std::string name;
     bool isFunction{true};
     RelocationStatus status{RelocationStatus::Missing};
     std::optional<LocatorKind> matchedBy;
     std::uint32_t candidateCount{0};
-    std::vector<Address> candidateRvas;
+    std::vector<Rva> candidateRvas;
 };
 
 struct ModuleRelocationReport

@@ -16,6 +16,7 @@ namespace mdreloc
 struct LoadedModuleSymbols
 {
     int schemaVersion{1};
+    Arch arch{Arch::X86};
     std::string moduleName;
     ModuleFingerprint fingerprint;
     std::vector<SymbolEntry> entries;
@@ -39,7 +40,7 @@ class SymbolStorage
 
     static bool Save(
         const std::filesystem::path& path, const std::string& moduleName,
-        const ModuleFingerprint& fingerprint,
+        Arch arch, const ModuleFingerprint& fingerprint,
         const std::vector<SymbolEntry>& activeEntries,
         const std::vector<SymbolEntry>& unresolvedEntries
     );

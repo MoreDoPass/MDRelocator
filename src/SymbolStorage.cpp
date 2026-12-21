@@ -45,6 +45,21 @@ namespace
     return out.empty() ? std::string("default") : out;
 }
 
+[[nodiscard]] const char* ArchToString(Arch arch) noexcept
+{
+    return ArchName(arch);
+}
+
+[[nodiscard]] Arch ArchFromString(std::string_view text) noexcept
+{
+    const std::string lower = ToLowerAscii(text);
+    if (lower == "x64" || lower == "amd64")
+    {
+        return Arch::X64;
+    }
+    return Arch::X86;
+}
+
 [[nodiscard]] const char* CallingConventionToString(
     CallingConvention cc
 ) noexcept
@@ -389,7 +404,7 @@ namespace
     {
         return std::nullopt;
     }
-    const Address rva = item.value("rva", 0u);
+    const Rva rva = item.value("rva", Rva{0});
     if (rva == 0 && !allowZeroRva)
     {
         return std::nullopt;
@@ -487,6 +502,10 @@ std::optional<LoadedModuleSymbols> SymbolStorage::Load(
 
         LoadedModuleSymbols loaded;
         loaded.schemaVersion = root.value("schemaVersion", 1);
+        loaded.arch = (loaded.schemaVersion >= 4 && root.contains("arch") &&
+                       root["arch"].is_string())
+                          ? ArchFromString(root["arch"].get<std::string>())
+                          : Arch::X86;
         loaded.moduleName = moduleName;
         if (loaded.schemaVersion >= 3 && root.contains("fingerprint"))
         {
@@ -529,7 +548,7 @@ std::optional<LoadedModuleSymbols> SymbolStorage::Load(
 }
 
 bool SymbolStorage::Save(
-    const std::filesystem::path& path, const std::string& moduleName,
+    const std::filesystem::path& path, const std::string& moduleName, Arch arch,
     const ModuleFingerprint& fingerprint,
     const std::vector<SymbolEntry>& activeEntries,
     const std::vector<SymbolEntry>& unresolvedEntries
@@ -560,7 +579,8 @@ bool SymbolStorage::Save(
     }
 
     nlohmann::json root = {
-        {"schemaVersion", 3},
+        {"schemaVersion", 4},
+        {"arch", ArchToString(arch)},
         {"module", moduleName},
         {"symbols", std::move(activeArr)}
     };

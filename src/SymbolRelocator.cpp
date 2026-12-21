@@ -25,15 +25,15 @@ constexpr std::size_t kMaxFunctionInstructions = 16384u;
 
 struct RelocatedFuncRange
 {
-    Address newStartRva{0};
-    Address newEndRva{0};
+    Rva newStartRva{0};
+    Rva newEndRva{0};
 };
 
 struct LocatorEvalResult
 {
     RelocationStatus status{RelocationStatus::Missing};
-    Address resolvedRva{0};
-    std::vector<Address> candidateRvas;
+    Rva resolvedRva{0};
+    std::vector<Rva> candidateRvas;
 };
 
 [[nodiscard]] bool IsInsideFunctionEntry(const SymbolEntry& entry) noexcept
@@ -50,20 +50,19 @@ struct LocatorEvalResult
 }
 
 [[nodiscard]] bool IsRvaInModule(
-    Address va, const ParsedModuleInfo& module, Address& outRva
+    Address va, const ParsedModuleInfo& module, Rva& outRva
 ) noexcept
 {
     if (module.size == 0 || va < module.baseAddress)
     {
         return false;
     }
-    const std::uint64_t diff = static_cast<std::uint64_t>(va) -
-                               static_cast<std::uint64_t>(module.baseAddress);
+    const std::uint64_t diff = va - module.baseAddress;
     if (diff == 0 || diff >= module.size)
     {
         return false;
     }
-    outRva = static_cast<Address>(diff);
+    outRva = static_cast<Rva>(diff);
     return true;
 }
 
@@ -71,11 +70,12 @@ struct LocatorEvalResult
     const ParsedModuleInfo& module, Address va
 ) noexcept
 {
-    if (va < module.baseAddress)
+    if (va < module.baseAddress || module.size == 0 ||
+        (va - module.baseAddress) >= module.size)
     {
         return nullptr;
     }
-    const Address rva = va - module.baseAddress;
+    const auto rva = static_cast<Rva>(va - module.baseAddress);
     for (const auto& sec : module.sections)
     {
         const std::uint32_t span = std::max(sec.virtualSize, sec.rawSize);
@@ -88,7 +88,7 @@ struct LocatorEvalResult
 }
 
 [[nodiscard]] bool IsFreshFunctionPrologue(
-    std::span<const DecodedInsn> lines, std::size_t idx
+    std::span<const DecodedInsn> lines, std::size_t idx, Arch arch
 ) noexcept
 {
     if (idx >= lines.size())
@@ -97,6 +97,27 @@ struct LocatorEvalResult
     }
 
     const DecodedInsn& l0 = lines[idx];
+    if (arch == Arch::X64)
+    {
+        if (l0.mnemonic == "push" && l0.operands == "rbp" &&
+            idx + 1u < lines.size())
+        {
+            const DecodedInsn& l1 = lines[idx + 1u];
+            if (l1.mnemonic == "mov" && l1.operands == "rbp, rsp")
+            {
+                return true;
+            }
+        }
+        if (l0.mnemonic == "mov" &&
+            l0.operands.starts_with("qword ptr [rsp + ") &&
+            (l0.operands.ends_with(", rbx") || l0.operands.ends_with(", rbp") ||
+             l0.operands.ends_with(", rsi") || l0.operands.ends_with(", rdi")))
+        {
+            return true;
+        }
+        return false;
+    }
+
     if (l0.mnemonic == "push" && l0.operands == "ebp" &&
         idx + 1u < lines.size())
     {
@@ -123,7 +144,7 @@ struct LocatorEvalResult
 }
 
 [[nodiscard]] bool IsInlineHookEntry(
-    std::span<const DecodedInsn> allLines, Address startAddr,
+    std::span<const DecodedInsn> allLines, Address startAddr, Arch arch,
     std::size_t& outResumeIndex
 ) noexcept
 {
@@ -169,7 +190,7 @@ struct LocatorEvalResult
     {
         return false;
     }
-    if (IsFreshFunctionPrologue(allLines, idx))
+    if (IsFreshFunctionPrologue(allLines, idx, arch))
     {
         return false;
     }
@@ -196,19 +217,17 @@ struct AnalyzedFunctionBounds
         return result;
     }
 
+    const Address maxUser = MaxUserAddress(module.arch);
     Address upperLimit = startAddr + static_cast<Address>(kMaxFunctionBytes);
-    if (upperLimit < startAddr)
+    if (upperLimit < startAddr || upperLimit > maxUser)
     {
-        upperLimit = 0xFFFFFFFFu;
+        upperLimit = maxUser;
     }
     if (const PeSectionInfo* sec = FindSectionInModule(module, startAddr))
     {
         const std::uint64_t secEnd64 =
-            static_cast<std::uint64_t>(sec->startVa) +
-            std::max(sec->virtualSize, sec->rawSize);
-        const Address secEnd = (secEnd64 > 0xFFFFFFFFull)
-                                   ? 0xFFFFFFFFu
-                                   : static_cast<Address>(secEnd64);
+            sec->startVa + std::max(sec->virtualSize, sec->rawSize);
+        const Address secEnd = (secEnd64 > maxUser) ? maxUser : secEnd64;
         if (secEnd > startAddr && secEnd < upperLimit)
         {
             upperLimit = secEnd;
@@ -236,7 +255,7 @@ struct AnalyzedFunctionBounds
 
     std::size_t hookResumeIndex = 0u;
     const bool startsWithInlineHook =
-        IsInlineHookEntry(lines, startAddr, hookResumeIndex);
+        IsInlineHookEntry(lines, startAddr, module.arch, hookResumeIndex);
 
     Address maxBranchTarget = startAddr;
     bool prevWasCallOrTerm = false;
@@ -300,7 +319,7 @@ struct AnalyzedFunctionBounds
         }
 
         if (i > 0 && !kept.empty() && line.address >= maxBranchTarget &&
-            prevWasCallOrTerm && IsFreshFunctionPrologue(lines, i))
+            prevWasCallOrTerm && IsFreshFunctionPrologue(lines, i, module.arch))
         {
             result.reachedEnd = true;
             break;
@@ -322,10 +341,13 @@ struct AnalyzedFunctionBounds
         {
             const auto tableBuf =
                 image.ReadBytes(*line.jumpTableAddress, 1024u);
-            for (std::size_t off = 0; off + 4u <= tableBuf.size(); off += 4u)
+            for (std::size_t off = 0;
+                 off + sizeof(std::uint32_t) <= tableBuf.size();
+                 off += sizeof(std::uint32_t))
             {
-                Address target = 0;
-                std::memcpy(&target, tableBuf.data() + off, sizeof(target));
+                std::uint32_t target32 = 0;
+                std::memcpy(&target32, tableBuf.data() + off, sizeof(target32));
+                const Address target = target32;
                 if (target < startAddr || target >= upperLimit)
                 {
                     break;
@@ -404,8 +426,9 @@ struct AnalyzedFunctionBounds
         return 0;
     }
 
-    Address lowerBound =
-        (address > 8192u) ? (address - 8192u) : module.baseAddress;
+    Address lowerBound = (address > module.baseAddress + 8192u)
+                             ? (address - 8192u)
+                             : module.baseAddress;
     if (const PeSectionInfo* sec = FindSectionInModule(module, address))
     {
         if (!sec->isExecutable)
@@ -480,14 +503,40 @@ struct AnalyzedFunctionBounds
             continue;
         }
 
-        const bool isPushEbpPrologue =
-            (off + 3u <= buf.size() && b0 == 0x55u &&
-             ((byteAt(off + 1u) == 0x8Bu && byteAt(off + 2u) == 0xECu) ||
-              (byteAt(off + 1u) == 0x89u && byteAt(off + 2u) == 0xE5u)));
-        const bool isHotpatchPrologue =
-            (off + 5u <= buf.size() && b0 == 0x8Bu &&
-             byteAt(off + 1u) == 0xFFu && byteAt(off + 2u) == 0x55u &&
-             byteAt(off + 3u) == 0x8Bu && byteAt(off + 4u) == 0xECu);
+        bool isKnownPrologue = false;
+        if (module.arch == Arch::X64)
+        {
+            const bool isHomeReg =
+                (off + 5u <= buf.size() && b0 == 0x48u &&
+                 byteAt(off + 1u) == 0x89u &&
+                 (byteAt(off + 2u) == 0x4Cu || byteAt(off + 2u) == 0x54u ||
+                  byteAt(off + 2u) == 0x5Cu || byteAt(off + 2u) == 0x6Cu ||
+                  byteAt(off + 2u) == 0x74u || byteAt(off + 2u) == 0x7Cu) &&
+                 byteAt(off + 3u) == 0x24u);
+            const bool isSaveFrame =
+                (off + 4u <= buf.size() &&
+                 ((b0 == 0x40u &&
+                   (byteAt(off + 1u) == 0x53u || byteAt(off + 1u) == 0x55u ||
+                    byteAt(off + 1u) == 0x56u || byteAt(off + 1u) == 0x57u)) ||
+                  (b0 == 0x48u && byteAt(off + 1u) == 0x83u &&
+                   byteAt(off + 2u) == 0xECu) ||
+                  (b0 == 0x48u && byteAt(off + 1u) == 0x8Bu &&
+                   byteAt(off + 2u) == 0xC4u)));
+            isKnownPrologue = isHomeReg || isSaveFrame;
+        }
+        else
+        {
+            const bool isPushEbpPrologue =
+                (off + 3u <= buf.size() && b0 == 0x55u &&
+                 ((byteAt(off + 1u) == 0x8Bu && byteAt(off + 2u) == 0xECu) ||
+                  (byteAt(off + 1u) == 0x89u && byteAt(off + 2u) == 0xE5u)));
+            const bool isHotpatchPrologue =
+                (off + 5u <= buf.size() && b0 == 0x8Bu &&
+                 byteAt(off + 1u) == 0xFFu && byteAt(off + 2u) == 0x55u &&
+                 byteAt(off + 3u) == 0x8Bu && byteAt(off + 4u) == 0xECu);
+            isKnownPrologue = isPushEbpPrologue || isHotpatchPrologue;
+        }
+
         const bool realInt3Boundary =
             (off > 0 && byteAt(off - 1u) == 0xCCu) &&
             (((cand & 0xFu) == 0u) ||
@@ -500,8 +549,7 @@ struct AnalyzedFunctionBounds
              byteAt(off - 1u) == 0xC3u ||
              (off >= 3u && byteAt(off - 3u) == 0xC2u));
 
-        if (isPushEbpPrologue || isHotpatchPrologue || realInt3Boundary ||
-            alignedAfterTerm)
+        if (isKnownPrologue || realInt3Boundary || alignedAfterTerm)
         {
             strongCandidates.push_back(cand);
         }
@@ -530,28 +578,32 @@ struct AnalyzedFunctionBounds
 }
 
 [[nodiscard]] bool OperandMatchesTarget(
-    const InsnOperand& op, Address target
+    const DetailedInsn& insn, Address target
 ) noexcept
 {
-    if (op.kind == InsnOpKind::Imm)
+    if (insn.line.targetAddress && *insn.line.targetAddress == target)
     {
-        return static_cast<Address>(static_cast<std::uint64_t>(op.imm)) ==
-               target;
+        return true;
     }
-    if (op.kind == InsnOpKind::Mem)
+    for (const auto& op : insn.operands)
     {
-        if (op.disp >= 0x10000LL || op.disp < -0x10000LL)
+        if (op.kind == InsnOpKind::Imm &&
+            static_cast<Address>(op.imm) == target)
         {
-            return static_cast<Address>(static_cast<std::int64_t>(op.disp)) ==
-                   target;
+            return true;
+        }
+        if (op.kind == InsnOpKind::Mem && op.baseReg.empty() &&
+            op.indexReg.empty() && static_cast<Address>(op.disp) == target)
+        {
+            return true;
         }
     }
     return false;
 }
 
-[[nodiscard]] std::optional<Address> VerifyStringXrefInsnAtImm(
+[[nodiscard]] std::optional<Address> VerifyStringXrefInsnAtOperand(
     const Disassembler& disassembler, const ModuleCodeImage& image,
-    Address immAddr, Address targetStrVa
+    Address opAddr, Address targetStrVa
 )
 {
     const ModuleMemorySlice* ownerSlice = nullptr;
@@ -561,10 +613,8 @@ struct AnalyzedFunctionBounds
         {
             continue;
         }
-        const std::uint64_t end64 =
-            static_cast<std::uint64_t>(s.baseAddress) + s.bytes.size();
-        if (immAddr >= s.baseAddress &&
-            static_cast<std::uint64_t>(immAddr) + 4u <= end64)
+        const std::uint64_t end64 = s.baseAddress + s.bytes.size();
+        if (opAddr >= s.baseAddress && opAddr + 4u <= end64)
         {
             ownerSlice = &s;
             break;
@@ -577,7 +627,7 @@ struct AnalyzedFunctionBounds
 
     const std::span<const std::byte> sliceSpan(ownerSlice->bytes);
     const std::size_t immOff =
-        static_cast<std::size_t>(immAddr - ownerSlice->baseAddress);
+        static_cast<std::size_t>(opAddr - ownerSlice->baseAddress);
     const std::size_t baseBack = std::min<std::size_t>(immOff, 128u);
     const std::size_t maxShifts =
         (immOff < 16u) ? 1u : std::min<std::size_t>(15u, baseBack + 1u);
@@ -597,8 +647,8 @@ struct AnalyzedFunctionBounds
 
         for (const auto& line : lines)
         {
-            if (line.address < immAddr &&
-                line.address + line.bytes.size() >= immAddr + 4u)
+            if (line.address < opAddr &&
+                line.address + line.bytes.size() >= opAddr + 4u)
             {
                 const std::size_t insnOff = static_cast<std::size_t>(
                     line.address - ownerSlice->baseAddress
@@ -616,16 +666,13 @@ struct AnalyzedFunctionBounds
                 {
                     break;
                 }
-                for (const auto& op : detailed.front().operands)
+                if (OperandMatchesTarget(detailed.front(), targetStrVa))
                 {
-                    if (OperandMatchesTarget(op, targetStrVa))
-                    {
-                        return line.address;
-                    }
+                    return line.address;
                 }
                 break;
             }
-            if (line.address >= immAddr)
+            if (line.address >= opAddr)
             {
                 break;
             }
@@ -633,6 +680,44 @@ struct AnalyzedFunctionBounds
     }
 
     return std::nullopt;
+}
+
+[[nodiscard]] std::vector<Address> FindRipRelativeHits(
+    const ModuleCodeImage& image, Address targetVa, std::size_t maxHits
+)
+{
+    std::vector<Address> hits;
+    for (const auto& slice : image.Slices())
+    {
+        if (!slice.isExecutable || slice.bytes.size() < 4u)
+        {
+            continue;
+        }
+        const auto* raw = slice.bytes.data();
+        const std::size_t limit = slice.bytes.size() - 4u;
+        for (std::size_t i = 0; i <= limit; ++i)
+        {
+            const Address nextIp =
+                slice.baseAddress + static_cast<Address>(i + 4u);
+            const std::int64_t diff = static_cast<std::int64_t>(targetVa) -
+                                      static_cast<std::int64_t>(nextIp);
+            if (diff < INT32_MIN || diff > INT32_MAX)
+            {
+                continue;
+            }
+            std::int32_t disp32 = 0;
+            std::memcpy(&disp32, raw + i, sizeof(disp32));
+            if (disp32 == static_cast<std::int32_t>(diff))
+            {
+                hits.push_back(slice.baseAddress + static_cast<Address>(i));
+                if (hits.size() >= maxHits)
+                {
+                    return hits;
+                }
+            }
+        }
+    }
+    return hits;
 }
 
 [[nodiscard]] LocatorEvalResult EvaluateExportLocator(
@@ -660,6 +745,20 @@ struct AnalyzedFunctionBounds
     return res;
 }
 
+[[nodiscard]] bool TryShiftAddress(
+    Address base, std::int32_t offset, Arch arch, Address& outAddr
+) noexcept
+{
+    const std::int64_t shifted = static_cast<std::int64_t>(base) + offset;
+    if (shifted <= 0 ||
+        static_cast<std::uint64_t>(shifted) > MaxUserAddress(arch))
+    {
+        return false;
+    }
+    outAddr = static_cast<Address>(shifted);
+    return true;
+}
+
 [[nodiscard]] LocatorEvalResult EvaluateFunctionAobLocator(
     const SymbolLocator& loc, const ParsedModuleInfo& module,
     const ModuleCodeImage& image
@@ -669,14 +768,10 @@ struct AnalyzedFunctionBounds
     const auto matches = image.FindPattern(loc.pattern, 8u, true);
     for (const Address m : matches)
     {
-        const std::int64_t shifted =
-            static_cast<std::int64_t>(m) + loc.matchOffset;
-        if (shifted <= 0 || shifted > 0xFFFFFFFFLL)
-        {
-            continue;
-        }
-        Address rva = 0;
-        if (IsRvaInModule(static_cast<Address>(shifted), module, rva))
+        Address shifted = 0;
+        Rva rva = 0;
+        if (TryShiftAddress(m, loc.matchOffset, module.arch, shifted) &&
+            IsRvaInModule(shifted, module, rva))
         {
             res.candidateRvas.push_back(rva);
         }
@@ -705,7 +800,7 @@ struct AnalyzedFunctionBounds
     }
 
     const auto matches = image.FindPattern(loc.pattern, 8u, true);
-    std::unordered_set<Address> uniqueTargets;
+    std::unordered_set<Rva> uniqueTargets;
 
     for (const Address m : matches)
     {
@@ -721,20 +816,21 @@ struct AnalyzedFunctionBounds
         {
             std::int32_t rel32 = 0;
             std::memcpy(&rel32, raw.data(), sizeof(rel32));
-            const std::int64_t target64 =
-                static_cast<std::int64_t>(m + loc.insnEndOffset) + rel32;
-            if (target64 <= 0 || target64 > 0xFFFFFFFFLL)
+            if (!TryShiftAddress(
+                    m + loc.insnEndOffset, rel32, module.arch, targetVa
+                ))
             {
                 continue;
             }
-            targetVa = static_cast<Address>(target64);
         }
         else
         {
-            std::memcpy(&targetVa, raw.data(), sizeof(targetVa));
+            std::uint32_t abs32 = 0;
+            std::memcpy(&abs32, raw.data(), sizeof(abs32));
+            targetVa = abs32;
         }
 
-        Address rva = 0;
+        Rva rva = 0;
         if (IsRvaInModule(targetVa, module, rva) &&
             uniqueTargets.insert(rva).second)
         {
@@ -782,22 +878,32 @@ struct AnalyzedFunctionBounds
     }
 
     const Address targetStrVa = strMatches.front();
-    BytePattern vaPat;
-    vaPat.bytes.resize(4u);
-    vaPat.mask.assign(4u, 1u);
-    std::memcpy(vaPat.bytes.data(), &targetStrVa, sizeof(targetStrVa));
+    std::vector<Address> rawHits;
+    if (module.arch == Arch::X64)
+    {
+        rawHits = FindRipRelativeHits(image, targetStrVa, 128u);
+    }
+    else
+    {
+        const auto targetStrVa32 = static_cast<std::uint32_t>(targetStrVa);
+        BytePattern vaPat;
+        vaPat.bytes.resize(sizeof(targetStrVa32));
+        vaPat.mask.assign(sizeof(targetStrVa32), 1u);
+        std::memcpy(vaPat.bytes.data(), &targetStrVa32, sizeof(targetStrVa32));
+        rawHits = image.FindPattern(vaPat, 128u, true);
+    }
 
-    const auto rawImmHits = image.FindPattern(vaPat, 128u, true);
-    if (rawImmHits.empty())
+    if (rawHits.empty())
     {
         return res;
     }
 
-    std::unordered_set<Address> uniqueFuncs;
-    for (const Address immVa : rawImmHits)
+    std::unordered_set<Rva> uniqueFuncs;
+    for (const Address hitVa : rawHits)
     {
-        const auto insnVa =
-            VerifyStringXrefInsnAtImm(disassembler, image, immVa, targetStrVa);
+        const auto insnVa = VerifyStringXrefInsnAtOperand(
+            disassembler, image, hitVa, targetStrVa
+        );
         if (!insnVa)
         {
             continue;
@@ -808,7 +914,7 @@ struct AnalyzedFunctionBounds
                 : FindProbableFunctionStartInImage(
                       image, disassembler, module, *insnVa
                   );
-        Address rva = 0;
+        Rva rva = 0;
         if (fnVa != 0 && IsRvaInModule(fnVa, module, rva) &&
             uniqueFuncs.insert(rva).second)
         {
@@ -849,14 +955,10 @@ struct AnalyzedFunctionBounds
         image.FindPatternInRange(loc.pattern, startVa, endVa, 8u);
     for (const Address m : matches)
     {
-        const std::int64_t shifted =
-            static_cast<std::int64_t>(m) + loc.matchOffset;
-        if (shifted <= 0 || shifted > 0xFFFFFFFFLL)
-        {
-            continue;
-        }
-        Address rva = 0;
-        if (IsRvaInModule(static_cast<Address>(shifted), module, rva))
+        Address shifted = 0;
+        Rva rva = 0;
+        if (TryShiftAddress(m, loc.matchOffset, module.arch, shifted) &&
+            IsRvaInModule(shifted, module, rva))
         {
             res.candidateRvas.push_back(rva);
         }
@@ -919,12 +1021,12 @@ RelocationOutput SymbolRelocator::RelocateModule(
         }
     }
 
-    std::unordered_map<Address, RelocatedFuncRange> relocatedFuncMap;
-    std::vector<Address> resolvedFuncRvas;
+    std::unordered_map<Rva, RelocatedFuncRange> relocatedFuncMap;
+    std::vector<Rva> resolvedFuncRvas;
 
     for (auto& entry : pass1Entries)
     {
-        const Address oldRva = entry.rva;
+        const Rva oldRva = entry.rva;
         RelocationItemReport item{
             .oldRva = oldRva,
             .newRva = 0,
@@ -935,8 +1037,8 @@ RelocationOutput SymbolRelocator::RelocateModule(
         };
 
         std::optional<LocatorKind> matchedKind;
-        std::vector<Address> ambiguousCandidates;
-        Address resolvedRva = 0;
+        std::vector<Rva> ambiguousCandidates;
+        Rva resolvedRva = 0;
 
         auto tryEvaluateKind = [&](LocatorKind kind) -> bool
         {
@@ -1049,7 +1151,7 @@ RelocationOutput SymbolRelocator::RelocateModule(
             resolvedFuncRvas.end()
         );
 
-        std::unordered_set<Address> neededParentStarts;
+        std::unordered_set<Rva> neededParentStarts;
         if (!options.computeFunctionEndRvas)
         {
             for (const auto& entry : pass2Entries)
@@ -1069,28 +1171,29 @@ RelocationOutput SymbolRelocator::RelocateModule(
             }
         }
 
-        std::unordered_map<Address, Address> analyzedEndByNewRva;
+        std::unordered_map<Rva, Rva> analyzedEndByNewRva;
         for (std::size_t i = 0; i < resolvedFuncRvas.size(); ++i)
         {
-            const Address fnRva = resolvedFuncRvas[i];
+            const Rva fnRva = resolvedFuncRvas[i];
             if (!options.computeFunctionEndRvas &&
                 !neededParentStarts.contains(fnRva))
             {
                 continue;
             }
 
-            const Address nextFnRva = (i + 1u < resolvedFuncRvas.size())
-                                          ? resolvedFuncRvas[i + 1u]
-                                          : 0u;
+            const Rva nextFnRva = (i + 1u < resolvedFuncRvas.size())
+                                      ? resolvedFuncRvas[i + 1u]
+                                      : 0u;
             const Address fnVa = module.baseAddress + fnRva;
 
-            Address endRva = 0;
+            Rva endRva = 0;
             if (boundsResolver)
             {
                 if (const auto endVa = boundsResolver->FindFunctionEndVa(fnVa);
-                    endVa && *endVa > fnVa)
+                    endVa && *endVa > fnVa &&
+                    (*endVa - module.baseAddress) <= module.size)
                 {
-                    endRva = *endVa - module.baseAddress;
+                    endRva = static_cast<Rva>(*endVa - module.baseAddress);
                 }
             }
             else
@@ -1100,9 +1203,12 @@ RelocationOutput SymbolRelocator::RelocateModule(
                 const auto bounds = AnalyzeFunctionInImage(
                     image, disassembler, module, fnVa, upperVa
                 );
-                if (bounds.reachedEnd && bounds.endAddress > fnVa)
+                if (bounds.reachedEnd && bounds.endAddress > fnVa &&
+                    (bounds.endAddress - module.baseAddress) <= module.size)
                 {
-                    endRva = bounds.endAddress - module.baseAddress;
+                    endRva = static_cast<Rva>(
+                        bounds.endAddress - module.baseAddress
+                    );
                 }
             }
 
@@ -1148,7 +1254,7 @@ RelocationOutput SymbolRelocator::RelocateModule(
 
         for (auto& [oldFuncRva, range] : relocatedFuncMap)
         {
-            Address boundEndRva = 0;
+            Rva boundEndRva = 0;
             if (const auto endIt = analyzedEndByNewRva.find(range.newStartRva);
                 endIt != analyzedEndByNewRva.end() &&
                 endIt->second > range.newStartRva)
@@ -1173,7 +1279,7 @@ RelocationOutput SymbolRelocator::RelocateModule(
 
     for (auto& entry : pass2Entries)
     {
-        const Address oldRva = entry.rva;
+        const Rva oldRva = entry.rva;
         RelocationItemReport item{
             .oldRva = oldRva,
             .newRva = 0,
@@ -1184,7 +1290,7 @@ RelocationOutput SymbolRelocator::RelocateModule(
         };
 
         bool resolvedOk = false;
-        std::vector<Address> ambiguousCandidates;
+        std::vector<Rva> ambiguousCandidates;
         for (auto& loc : entry.locators)
         {
             if (loc.kind != LocatorKind::InsideFunctionAob)
@@ -1203,7 +1309,7 @@ RelocationOutput SymbolRelocator::RelocateModule(
             );
             if (eval.status == RelocationStatus::Resolved)
             {
-                const Address oldParentRva = loc.parentFunctionRva;
+                const Rva oldParentRva = loc.parentFunctionRva;
                 for (auto& updateLoc : entry.locators)
                 {
                     if (updateLoc.kind == LocatorKind::InsideFunctionAob &&

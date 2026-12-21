@@ -14,7 +14,7 @@ namespace
 {
 
 [[nodiscard]] std::optional<Address> ExtractTargetAddress(
-    const cs_insn* insn, bool& outIsIndirect
+    const cs_insn* insn, Arch arch, bool& outIsIndirect
 ) noexcept
 {
     outIsIndirect = false;
@@ -22,31 +22,60 @@ namespace
     {
         return std::nullopt;
     }
+
     const cs_x86& x86 = insn->detail->x86;
     const std::string_view mnemonic(insn->mnemonic);
     const bool isBranch =
         (!mnemonic.empty() && mnemonic[0] == 'j') || (mnemonic == "call");
+    const bool isLea = (mnemonic == "lea");
+    const Address maxAddr = MaxUserAddress(arch);
 
     for (std::uint8_t i = 0; i < x86.op_count; ++i)
     {
         const cs_x86_op& op = x86.operands[i];
         if (op.type == X86_OP_IMM)
         {
-            const auto val = static_cast<std::uint64_t>(op.imm);
-            if (val <= 0xFFFFFFFFull && (isBranch || val >= 0x00010000ull))
+            const std::uint64_t val =
+                (arch == Arch::X86)
+                    ? (static_cast<std::uint64_t>(op.imm) & 0xFFFFFFFFull)
+                    : static_cast<std::uint64_t>(op.imm);
+            if (val <= maxAddr && (isBranch || val >= 0x00010000ull))
             {
                 outIsIndirect = false;
-                return static_cast<Address>(val);
+                return val;
             }
         }
         else if (op.type == X86_OP_MEM)
         {
-            const auto addr32 = static_cast<Address>(op.mem.disp);
-            if (op.mem.base == X86_REG_INVALID &&
-                op.mem.index == X86_REG_INVALID && addr32 >= 0x00010000u)
+            if (arch == Arch::X64 && op.mem.base == X86_REG_RIP &&
+                op.mem.index == X86_REG_INVALID)
             {
-                outIsIndirect = true;
-                return addr32;
+                const std::int64_t nextIp =
+                    static_cast<std::int64_t>(insn->address) +
+                    static_cast<std::int64_t>(insn->size);
+                const std::int64_t target64 = nextIp + op.mem.disp;
+                if (target64 >= 0x00010000LL &&
+                    static_cast<std::uint64_t>(target64) <= maxAddr)
+                {
+                    outIsIndirect = !isLea;
+                    return static_cast<Address>(target64);
+                }
+            }
+            else if (
+                op.mem.base == X86_REG_INVALID &&
+                op.mem.index == X86_REG_INVALID
+            )
+            {
+                const std::uint64_t rawDisp =
+                    (arch == Arch::X86)
+                        ? (static_cast<std::uint64_t>(op.mem.disp) &
+                           0xFFFFFFFFull)
+                        : static_cast<std::uint64_t>(op.mem.disp);
+                if (rawDisp >= 0x00010000ull && rawDisp <= maxAddr)
+                {
+                    outIsIndirect = !isLea;
+                    return rawDisp;
+                }
             }
         }
     }
@@ -54,10 +83,11 @@ namespace
 }
 
 [[nodiscard]] std::optional<Address> ExtractJumpTableAddress(
-    const cs_insn* insn
+    const cs_insn* insn, Arch arch
 ) noexcept
 {
-    if (!insn || !insn->detail || std::string_view(insn->mnemonic) != "jmp")
+    if (arch != Arch::X86 || !insn || !insn->detail ||
+        std::string_view(insn->mnemonic) != "jmp")
     {
         return std::nullopt;
     }
@@ -67,48 +97,74 @@ namespace
     {
         const cs_x86_op& op = x86.operands[0];
         if (op.mem.base == X86_REG_INVALID && op.mem.index != X86_REG_INVALID &&
-            op.mem.scale == 4 && op.mem.disp >= 0x00010000LL &&
-            op.mem.disp <= 0xFFFFFFFFLL)
+            op.mem.scale == 4)
         {
-            return static_cast<Address>(op.mem.disp);
+            const std::uint64_t tableVa =
+                static_cast<std::uint64_t>(op.mem.disp) & 0xFFFFFFFFull;
+            if (tableVa >= 0x00010000ull)
+            {
+                return tableVa;
+            }
         }
     }
     return std::nullopt;
 }
 
-void PopulateDecodedInsn(DecodedInsn& line, const cs_insn* insn)
+void PopulateDecodedInsn(DecodedInsn& line, const cs_insn* insn, Arch arch)
 {
     line.address = static_cast<Address>(insn->address);
     line.bytes.assign(insn->bytes, insn->bytes + insn->size);
     line.mnemonic = insn->mnemonic;
     line.operands = insn->op_str;
-    line.targetAddress = ExtractTargetAddress(insn, line.targetIsIndirect);
-    line.jumpTableAddress = ExtractJumpTableAddress(insn);
+    line.targetAddress =
+        ExtractTargetAddress(insn, arch, line.targetIsIndirect);
+    line.jumpTableAddress = ExtractJumpTableAddress(insn, arch);
+}
+
+struct CapstonePair
+{
+    csh handle{0};
+    cs_insn* insn{nullptr};
+};
+
+[[nodiscard]] CapstonePair OpenCapstone(Arch arch)
+{
+    const cs_mode mode = (arch == Arch::X64) ? CS_MODE_64 : CS_MODE_32;
+    CapstonePair pair;
+    if (cs_open(CS_ARCH_X86, mode, &pair.handle) != CS_ERR_OK)
+    {
+        throw std::runtime_error(
+            (arch == Arch::X64) ? "Failed to initialize Capstone x86-64"
+                                : "Failed to initialize Capstone x86-32"
+        );
+    }
+    cs_option(pair.handle, CS_OPT_SKIPDATA, CS_OPT_ON);
+    cs_option(pair.handle, CS_OPT_DETAIL, CS_OPT_ON);
+    pair.insn = cs_malloc(pair.handle);
+    if (!pair.insn)
+    {
+        cs_close(&pair.handle);
+        throw std::runtime_error(
+            "Failed to allocate Capstone instruction buffer"
+        );
+    }
+    return pair;
 }
 
 }  // namespace
 
 struct Disassembler::Impl
 {
+    Arch arch{Arch::X86};
     csh handle{0};
     cs_insn* insn{nullptr};
 
-    Impl()
+    explicit Impl(Arch initialArch)
+        : arch((initialArch == Arch::X64) ? Arch::X64 : Arch::X86)
     {
-        if (cs_open(CS_ARCH_X86, CS_MODE_32, &handle) != CS_ERR_OK)
-        {
-            throw std::runtime_error("Failed to initialize Capstone x86-32");
-        }
-        cs_option(handle, CS_OPT_SKIPDATA, CS_OPT_ON);
-        cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
-        insn = cs_malloc(handle);
-        if (!insn)
-        {
-            cs_close(&handle);
-            throw std::runtime_error(
-                "Failed to allocate Capstone instruction buffer"
-            );
-        }
+        const CapstonePair pair = OpenCapstone(arch);
+        handle = pair.handle;
+        insn = pair.insn;
     }
 
     ~Impl()
@@ -123,18 +179,52 @@ struct Disassembler::Impl
         }
     }
 
+    void SwitchArch(Arch nextArch)
+    {
+        const Arch normalized = (nextArch == Arch::X64) ? Arch::X64 : Arch::X86;
+        if (normalized == arch)
+        {
+            return;
+        }
+        const CapstonePair pair = OpenCapstone(normalized);
+        if (insn)
+        {
+            cs_free(insn, 1);
+        }
+        if (handle)
+        {
+            cs_close(&handle);
+        }
+        handle = pair.handle;
+        insn = pair.insn;
+        arch = normalized;
+    }
+
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
 };
 
-Disassembler::Disassembler()
-    : impl_(std::make_unique<Impl>())
+Disassembler::Disassembler(Arch arch)
+    : impl_(std::make_unique<Impl>(arch))
 {
 }
 
 Disassembler::~Disassembler() = default;
 Disassembler::Disassembler(Disassembler&&) noexcept = default;
 Disassembler& Disassembler::operator=(Disassembler&&) noexcept = default;
+
+void Disassembler::SetArch(Arch arch)
+{
+    if (impl_)
+    {
+        impl_->SwitchArch(arch);
+    }
+}
+
+Arch Disassembler::GetArch() const noexcept
+{
+    return impl_ ? impl_->arch : Arch::Unknown;
+}
 
 std::vector<DecodedInsn> Disassembler::Disassemble(
     std::span<const std::byte> code, Address baseAddress,
@@ -165,7 +255,7 @@ std::vector<DecodedInsn> Disassembler::Disassemble(
         }
 
         DecodedInsn line;
-        PopulateDecodedInsn(line, impl_->insn);
+        PopulateDecodedInsn(line, impl_->insn, impl_->arch);
         lines.push_back(std::move(line));
     }
 
@@ -201,7 +291,7 @@ std::vector<DetailedInsn> Disassembler::DisassembleDetailed(
         }
 
         DetailedInsn detailed;
-        PopulateDecodedInsn(detailed.line, impl_->insn);
+        PopulateDecodedInsn(detailed.line, impl_->insn, impl_->arch);
 
         const std::string_view mnemonic(impl_->insn->mnemonic);
         detailed.isCall = (mnemonic == "call");
@@ -317,13 +407,13 @@ std::optional<TraceInsnInfo> Disassembler::DecodeTraceInsn(
     info.isCall = (mnemonic == "call");
     info.isRet =
         (mnemonic == "ret" || mnemonic == "retn" || mnemonic == "retf" ||
-         mnemonic == "iret" || mnemonic == "iretd");
+         mnemonic == "iret" || mnemonic == "iretd" || mnemonic == "iretq");
     info.isUncondJump = (mnemonic == "jmp");
     info.isJump = (!mnemonic.empty() && mnemonic[0] == 'j');
     info.isCondJump = info.isJump && !info.isUncondJump;
     info.isRep = mnemonic.starts_with("rep");
     info.targetAddress =
-        ExtractTargetAddress(impl_->insn, info.targetIsIndirect);
+        ExtractTargetAddress(impl_->insn, impl_->arch, info.targetIsIndirect);
 
     info.text.reserve(
         mnemonic.size() + (operands.empty() ? 0 : operands.size() + 1)
@@ -347,7 +437,8 @@ Address Disassembler::FindAlignedBackwardStart(
         return targetAddr;
     }
 
-    const std::size_t targetOffset = targetAddr - windowBase;
+    const std::size_t targetOffset =
+        static_cast<std::size_t>(targetAddr - windowBase);
     if (targetOffset >= window.size())
     {
         return targetAddr;
@@ -357,7 +448,8 @@ Address Disassembler::FindAlignedBackwardStart(
     for (std::size_t back = maxBack; back >= 8; --back)
     {
         const Address candidate = targetAddr - static_cast<Address>(back);
-        const std::size_t startIdx = candidate - windowBase;
+        const std::size_t startIdx =
+            static_cast<std::size_t>(candidate - windowBase);
         const auto* codePtr =
             reinterpret_cast<const std::uint8_t*>(window.data() + startIdx);
         std::size_t remaining = window.size() - startIdx;

@@ -82,13 +82,16 @@ struct TraceInsnInfo
 class Disassembler
 {
    public:
-    Disassembler();
+    explicit Disassembler(Arch arch = Arch::X86);
     ~Disassembler();
 
     Disassembler(const Disassembler&) = delete;
     Disassembler& operator=(const Disassembler&) = delete;
     Disassembler(Disassembler&&) noexcept;
     Disassembler& operator=(Disassembler&&) noexcept;
+
+    void SetArch(Arch arch);
+    [[nodiscard]] Arch GetArch() const noexcept;
 
     [[nodiscard]] std::vector<DecodedInsn> Disassemble(
         std::span<const std::byte> code, Address baseAddress,
