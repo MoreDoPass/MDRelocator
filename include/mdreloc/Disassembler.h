@@ -112,6 +112,12 @@ class Disassembler
         Address targetAddr
     ) const;
 
+    [[nodiscard]] std::optional<DetailedInsn> VerifyInsnAtOperand(
+        std::span<const std::byte> codeSlice, Address sliceBase,
+        Address operandAddr, Address expectedTarget,
+        std::size_t* outMatchedOpIndex = nullptr
+    ) const;
+
    private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

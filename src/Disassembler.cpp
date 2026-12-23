@@ -86,8 +86,7 @@ namespace
     const cs_insn* insn, Arch arch
 ) noexcept
 {
-    if (arch != Arch::X86 || !insn || !insn->detail ||
-        std::string_view(insn->mnemonic) != "jmp")
+    if (!insn || !insn->detail || std::string_view(insn->mnemonic) != "jmp")
     {
         return std::nullopt;
     }
@@ -96,12 +95,13 @@ namespace
     if (x86.op_count == 1 && x86.operands[0].type == X86_OP_MEM)
     {
         const cs_x86_op& op = x86.operands[0];
+        const int expectedScale = (arch == Arch::X64) ? 8 : 4;
         if (op.mem.base == X86_REG_INVALID && op.mem.index != X86_REG_INVALID &&
-            op.mem.scale == 4)
+            op.mem.scale == expectedScale)
         {
-            const std::uint64_t tableVa =
-                static_cast<std::uint64_t>(op.mem.disp) & 0xFFFFFFFFull;
-            if (tableVa >= 0x00010000ull)
+            const Address tableVa =
+                static_cast<Address>(op.mem.disp) & AddressMask(arch);
+            if (tableVa >= 0x00010000ull && tableVa <= MaxUserAddress(arch))
             {
                 return tableVa;
             }
@@ -492,6 +492,111 @@ Address Disassembler::FindAlignedBackwardStart(
     }
 
     return targetAddr;
+}
+
+std::optional<DetailedInsn> Disassembler::VerifyInsnAtOperand(
+    std::span<const std::byte> codeSlice, Address sliceBase,
+    Address operandAddr, Address expectedTarget, std::size_t* outMatchedOpIndex
+) const
+{
+    if (!impl_ || codeSlice.empty() || operandAddr < sliceBase)
+    {
+        return std::nullopt;
+    }
+
+    const std::size_t immOff =
+        static_cast<std::size_t>(operandAddr - sliceBase);
+    if (immOff + 4u > codeSlice.size())
+    {
+        return std::nullopt;
+    }
+
+    const Address addrMask = AddressMask(impl_->arch);
+    const std::size_t baseBack = std::min<std::size_t>(immOff, 128u);
+    const std::size_t maxShifts =
+        (immOff < 16u) ? 1u : std::min<std::size_t>(15u, baseBack + 1u);
+
+    for (std::size_t shift = 0; shift < maxShifts; ++shift)
+    {
+        const std::size_t startOff =
+            (immOff < 16u) ? 0u : (immOff - baseBack + shift);
+        const Address startVa = sliceBase + static_cast<Address>(startOff);
+        const std::size_t sliceLen = std::min<std::size_t>(
+            codeSlice.size() - startOff, (immOff - startOff) + 16u
+        );
+        const auto lines =
+            Disassemble(codeSlice.subspan(startOff, sliceLen), startVa, 0);
+
+        for (const auto& line : lines)
+        {
+            if (line.address < operandAddr &&
+                line.address + line.bytes.size() >= operandAddr + 4u)
+            {
+                const std::size_t insnOff =
+                    static_cast<std::size_t>(line.address - sliceBase);
+                const auto detailed = DisassembleDetailed(
+                    codeSlice.subspan(
+                        insnOff,
+                        std::min<std::size_t>(codeSlice.size() - insnOff, 16u)
+                    ),
+                    line.address, 1
+                );
+                if (detailed.empty() ||
+                    detailed.front().line.address != line.address)
+                {
+                    break;
+                }
+
+                const DetailedInsn& insn = detailed.front();
+                for (std::size_t opIdx = 0; opIdx < insn.operands.size();
+                     ++opIdx)
+                {
+                    const InsnOperand& op = insn.operands[opIdx];
+                    bool matched = false;
+                    if (op.kind == InsnOpKind::Imm)
+                    {
+                        matched = (static_cast<Address>(op.imm) & addrMask) ==
+                                  expectedTarget;
+                    }
+                    else if (op.kind == InsnOpKind::Mem)
+                    {
+                        if (op.baseReg == "rip" && insn.line.targetAddress &&
+                            *insn.line.targetAddress == expectedTarget)
+                        {
+                            matched = true;
+                        }
+                        else if (op.baseReg.empty() && op.indexReg.empty())
+                        {
+                            matched = (static_cast<Address>(op.disp) &
+                                       addrMask) == expectedTarget;
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        if (outMatchedOpIndex)
+                        {
+                            *outMatchedOpIndex = opIdx;
+                        }
+                        return insn;
+                    }
+                }
+
+                if (!outMatchedOpIndex && insn.line.targetAddress &&
+                    *insn.line.targetAddress == expectedTarget)
+                {
+                    return insn;
+                }
+                break;
+            }
+            if (line.address >= operandAddr)
+            {
+                break;
+            }
+        }
+    }
+
+    return std::nullopt;
 }
 
 }  // namespace mdreloc

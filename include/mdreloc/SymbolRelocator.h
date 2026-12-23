@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "mdreloc/BaseTypes.h"
@@ -10,10 +13,55 @@
 namespace mdreloc
 {
 
+struct DecodedInsn;
 class Disassembler;
 class IMemorySource;
 struct ModuleFingerprint;
 struct ParsedModuleInfo;
+
+struct FunctionAnalysisOptions
+{
+    Address upperOverride{0};
+    std::size_t maxFunctionBytes{65536u};
+    std::size_t maxInstructions{16384u};
+};
+
+struct AnalyzedFunctionResult
+{
+    Address startAddress{0};
+    Address endAddress{0};
+    bool reachedEnd{false};
+    std::vector<DecodedInsn> lines;
+};
+
+struct JumpTableScanResult
+{
+    Address tableAddress{0};
+    std::uint8_t entrySize{4};
+    std::vector<Address> targets;
+};
+
+class FunctionAnalyzer
+{
+   public:
+    [[nodiscard]] static AnalyzedFunctionResult AnalyzeFunction(
+        const IMemorySource& memory, const Disassembler& disassembler,
+        const ParsedModuleInfo* module, Arch arch, Address startAddr,
+        FunctionAnalysisOptions options = {}
+    );
+
+    [[nodiscard]] static Address FindProbableFunctionStart(
+        const IMemorySource& memory, const Disassembler& disassembler,
+        const ParsedModuleInfo* module, Arch arch, Address address
+    );
+
+    [[nodiscard]] static std::optional<JumpTableScanResult> TryResolveJumpTable(
+        const IMemorySource& memory, const Disassembler& disassembler,
+        const ParsedModuleInfo* module, Arch arch,
+        std::span<const DecodedInsn> contextWindow, std::size_t jmpIndex,
+        Address boundLo, Address boundHi
+    );
+};
 
 struct RelocationOutput
 {

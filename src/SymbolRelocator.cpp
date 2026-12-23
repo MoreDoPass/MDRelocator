@@ -20,8 +20,60 @@ namespace mdreloc
 namespace
 {
 
-constexpr std::size_t kMaxFunctionBytes = 65536u;
-constexpr std::size_t kMaxFunctionInstructions = 16384u;
+constexpr std::size_t kFunctionChunkBytes = 8192u;
+constexpr std::size_t kMaxJumpTableEntries = 256u;
+
+class ModuleCodeImageSource final : public IMemorySource
+{
+   public:
+    explicit ModuleCodeImageSource(const ModuleCodeImage& image) noexcept
+        : image_(image)
+    {
+    }
+
+    [[nodiscard]] std::vector<std::byte> ReadMemory(
+        Address baseAddress, std::size_t size
+    ) const override
+    {
+        return image_.ReadBytes(baseAddress, size);
+    }
+
+    [[nodiscard]] std::vector<MemoryChunk> ReadCommittedChunks(
+        Address startAddress, std::uint32_t span
+    ) const override
+    {
+        std::vector<MemoryChunk> out;
+        const std::uint64_t end64 =
+            static_cast<std::uint64_t>(startAddress) + span;
+        for (const auto& slice : image_.Slices())
+        {
+            const std::uint64_t sliceEnd =
+                slice.baseAddress + slice.bytes.size();
+            const Address lo = std::max(slice.baseAddress, startAddress);
+            const std::uint64_t hi = std::min(sliceEnd, end64);
+            if (hi <= lo)
+            {
+                continue;
+            }
+            const auto off = static_cast<std::size_t>(lo - slice.baseAddress);
+            const auto len = static_cast<std::size_t>(hi - lo);
+            out.push_back(
+                MemoryChunk{
+                    .baseAddress = lo,
+                    .bytes = std::vector<std::byte>(
+                        slice.bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                        slice.bytes.begin() +
+                            static_cast<std::ptrdiff_t>(off + len)
+                    )
+                }
+            );
+        }
+        return out;
+    }
+
+   private:
+    const ModuleCodeImage& image_;
+};
 
 struct RelocatedFuncRange
 {
@@ -87,6 +139,133 @@ struct LocatorEvalResult
     return nullptr;
 }
 
+[[nodiscard]] std::string_view CanonicalReg64Name(std::string_view reg) noexcept
+{
+    if (reg == "eax" || reg == "rax")
+    {
+        return "rax";
+    }
+    if (reg == "ebx" || reg == "rbx")
+    {
+        return "rbx";
+    }
+    if (reg == "ecx" || reg == "rcx")
+    {
+        return "rcx";
+    }
+    if (reg == "edx" || reg == "rdx")
+    {
+        return "rdx";
+    }
+    if (reg == "esi" || reg == "rsi")
+    {
+        return "rsi";
+    }
+    if (reg == "edi" || reg == "rdi")
+    {
+        return "rdi";
+    }
+    if (reg == "ebp" || reg == "rbp")
+    {
+        return "rbp";
+    }
+    if (reg == "esp" || reg == "rsp")
+    {
+        return "rsp";
+    }
+    if (reg.size() >= 2 && reg[0] == 'r' && reg[1] >= '8' && reg[1] <= '9')
+    {
+        if (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b')
+        {
+            return reg.substr(0, reg.size() - 1u);
+        }
+    }
+    return reg;
+}
+
+[[nodiscard]] bool IsExecutableTarget(
+    const ParsedModuleInfo* module, Address va
+) noexcept
+{
+    if (!module)
+    {
+        return true;
+    }
+    const PeSectionInfo* sec = FindSectionInModule(*module, va);
+    return sec && sec->isExecutable;
+}
+
+[[nodiscard]] std::optional<JumpTableScanResult> ValidateJumpTableEntries(
+    const IMemorySource& memory, const ParsedModuleInfo* module,
+    Address tableAddress, std::uint8_t entrySize, Address entryBase,
+    bool signedRel32, Address boundLo, Address boundHi
+)
+{
+    if (tableAddress == 0 || (entrySize != 4u && entrySize != 8u))
+    {
+        return std::nullopt;
+    }
+
+    const std::vector<std::byte> buf =
+        memory.ReadMemory(tableAddress, kMaxJumpTableEntries * entrySize);
+    if (buf.size() < 2u * entrySize)
+    {
+        return std::nullopt;
+    }
+
+    JumpTableScanResult res;
+    res.tableAddress = tableAddress;
+    res.entrySize = entrySize;
+
+    for (std::size_t off = 0; off + entrySize <= buf.size(); off += entrySize)
+    {
+        Address target = 0;
+        if (entrySize == 8u)
+        {
+            std::uint64_t val64 = 0;
+            std::memcpy(&val64, buf.data() + off, sizeof(val64));
+            target = val64;
+        }
+        else if (entryBase == 0)
+        {
+            std::uint32_t val32 = 0;
+            std::memcpy(&val32, buf.data() + off, sizeof(val32));
+            target = val32;
+        }
+        else if (signedRel32)
+        {
+            std::int32_t rel32 = 0;
+            std::memcpy(&rel32, buf.data() + off, sizeof(rel32));
+            const std::int64_t resolved =
+                static_cast<std::int64_t>(entryBase) + rel32;
+            if (resolved <= 0)
+            {
+                break;
+            }
+            target = static_cast<Address>(resolved);
+        }
+        else
+        {
+            std::uint32_t rva32 = 0;
+            std::memcpy(&rva32, buf.data() + off, sizeof(rva32));
+            target = entryBase + rva32;
+        }
+
+        if (target < boundLo || target >= boundHi ||
+            !IsExecutableTarget(module, target))
+        {
+            break;
+        }
+        res.targets.push_back(target);
+    }
+
+    if (res.targets.size() < 2u)
+    {
+        return std::nullopt;
+    }
+    return res;
+}
+
 [[nodiscard]] bool IsFreshFunctionPrologue(
     std::span<const DecodedInsn> lines, std::size_t idx, Arch arch
 ) noexcept
@@ -144,8 +323,8 @@ struct LocatorEvalResult
 }
 
 [[nodiscard]] bool IsInlineHookEntry(
-    std::span<const DecodedInsn> allLines, Address startAddr, Arch arch,
-    std::size_t& outResumeIndex
+    std::span<const DecodedInsn> allLines, Address startAddr,
+    std::size_t maxFunctionBytes, Arch arch, std::size_t& outResumeIndex
 ) noexcept
 {
     if (allLines.size() < 2u || allLines[0].mnemonic != "jmp")
@@ -155,7 +334,7 @@ struct LocatorEvalResult
 
     const bool isFarOrExternal =
         !allLines[0].targetAddress || *allLines[0].targetAddress < startAddr ||
-        *allLines[0].targetAddress >= startAddr + kMaxFunctionBytes;
+        *allLines[0].targetAddress >= startAddr + maxFunctionBytes;
     if (!isFarOrExternal)
     {
         return false;
@@ -199,414 +378,11 @@ struct LocatorEvalResult
     return true;
 }
 
-struct AnalyzedFunctionBounds
-{
-    Address endAddress{0};
-    bool reachedEnd{false};
-    std::vector<Address> insnAddresses;
-};
-
-[[nodiscard]] AnalyzedFunctionBounds AnalyzeFunctionInImage(
-    const ModuleCodeImage& image, const Disassembler& disassembler,
-    const ParsedModuleInfo& module, Address startAddr, Address upperOverride = 0
-)
-{
-    AnalyzedFunctionBounds result;
-    if (startAddr == 0 || image.Empty())
-    {
-        return result;
-    }
-
-    const Address maxUser = MaxUserAddress(module.arch);
-    Address upperLimit = startAddr + static_cast<Address>(kMaxFunctionBytes);
-    if (upperLimit < startAddr || upperLimit > maxUser)
-    {
-        upperLimit = maxUser;
-    }
-    if (const PeSectionInfo* sec = FindSectionInModule(module, startAddr))
-    {
-        const std::uint64_t secEnd64 =
-            sec->startVa + std::max(sec->virtualSize, sec->rawSize);
-        const Address secEnd = (secEnd64 > maxUser) ? maxUser : secEnd64;
-        if (secEnd > startAddr && secEnd < upperLimit)
-        {
-            upperLimit = secEnd;
-        }
-    }
-    if (upperOverride > startAddr && upperOverride < upperLimit)
-    {
-        upperLimit = upperOverride;
-    }
-
-    const std::size_t readLen =
-        static_cast<std::size_t>(upperLimit - startAddr);
-    const std::vector<std::byte> codeBuf = image.ReadBytes(startAddr, readLen);
-    if (codeBuf.empty())
-    {
-        return result;
-    }
-
-    auto lines =
-        disassembler.Disassemble(codeBuf, startAddr, kMaxFunctionInstructions);
-    if (lines.empty())
-    {
-        return result;
-    }
-
-    std::size_t hookResumeIndex = 0u;
-    const bool startsWithInlineHook =
-        IsInlineHookEntry(lines, startAddr, module.arch, hookResumeIndex);
-
-    Address maxBranchTarget = startAddr;
-    bool prevWasCallOrTerm = false;
-    bool prevWasStrictTerm = false;
-    std::size_t consecutiveZeroAdd = 0u;
-    std::size_t consecutiveInt3 = 0u;
-    std::vector<DecodedInsn> kept;
-    kept.reserve(lines.size());
-
-    for (std::size_t i = 0; i < lines.size(); ++i)
-    {
-        const auto& line = lines[i];
-
-        if (line.bytes.size() == 2u && line.bytes[0] == 0 && line.bytes[1] == 0)
-        {
-            ++consecutiveZeroAdd;
-            if (consecutiveZeroAdd >= 6u && !kept.empty())
-            {
-                for (std::size_t k = 1u;
-                     k < consecutiveZeroAdd && !kept.empty(); ++k)
-                {
-                    kept.pop_back();
-                }
-                result.reachedEnd = true;
-                break;
-            }
-        }
-        else
-        {
-            consecutiveZeroAdd = 0u;
-        }
-
-        if (line.mnemonic == "int3")
-        {
-            ++consecutiveInt3;
-            const std::size_t minSafeLines =
-                startsWithInlineHook ? (hookResumeIndex + 1u) : 2u;
-            if (consecutiveInt3 >= 2u && kept.size() >= minSafeLines &&
-                (line.address >= maxBranchTarget || prevWasStrictTerm))
-            {
-                for (std::size_t k = 1u; k < consecutiveInt3 && !kept.empty();
-                     ++k)
-                {
-                    kept.pop_back();
-                }
-                result.reachedEnd = true;
-                break;
-            }
-        }
-        else
-        {
-            consecutiveInt3 = 0u;
-        }
-
-        if ((line.mnemonic == "int3" || line.mnemonic == "nop") &&
-            !kept.empty() && line.address >= maxBranchTarget &&
-            prevWasCallOrTerm)
-        {
-            result.reachedEnd = true;
-            break;
-        }
-
-        if (i > 0 && !kept.empty() && line.address >= maxBranchTarget &&
-            prevWasCallOrTerm && IsFreshFunctionPrologue(lines, i, module.arch))
-        {
-            result.reachedEnd = true;
-            break;
-        }
-
-        if (!line.mnemonic.empty() && line.mnemonic[0] == 'j' &&
-            !line.targetIsIndirect && line.targetAddress)
-        {
-            const Address target = *line.targetAddress;
-            if (target >= startAddr && target < upperLimit &&
-                target > maxBranchTarget)
-            {
-                maxBranchTarget = target;
-            }
-        }
-
-        bool hasJumpTableTargets = false;
-        if (line.mnemonic == "jmp" && line.jumpTableAddress)
-        {
-            const auto tableBuf =
-                image.ReadBytes(*line.jumpTableAddress, 1024u);
-            for (std::size_t off = 0;
-                 off + sizeof(std::uint32_t) <= tableBuf.size();
-                 off += sizeof(std::uint32_t))
-            {
-                std::uint32_t target32 = 0;
-                std::memcpy(&target32, tableBuf.data() + off, sizeof(target32));
-                const Address target = target32;
-                if (target < startAddr || target >= upperLimit)
-                {
-                    break;
-                }
-                hasJumpTableTargets = true;
-                if (target > maxBranchTarget)
-                {
-                    maxBranchTarget = target;
-                }
-            }
-        }
-
-        const bool isRet =
-            (line.mnemonic == "ret" || line.mnemonic == "retn" ||
-             line.mnemonic == "retf");
-        const bool isFatalTrap =
-            (line.mnemonic == "ud2" || line.mnemonic == "hlt" ||
-             (line.mnemonic == "int" && line.operands == "0x29"));
-        const bool isUncondJmp = (line.mnemonic == "jmp");
-        const bool isTailJump =
-            isUncondJmp && !hasJumpTableTargets &&
-            (!line.targetAddress || *line.targetAddress < startAddr ||
-             *line.targetAddress >= upperLimit);
-
-        prevWasCallOrTerm =
-            (line.mnemonic == "call" || isRet || isFatalTrap || isUncondJmp);
-        if (line.mnemonic != "int3")
-        {
-            prevWasStrictTerm = (isRet || isFatalTrap || isUncondJmp);
-        }
-
-        const Address addr = line.address;
-        const bool isFirstInsn = kept.empty();
-        kept.push_back(line);
-
-        if (isFirstInsn && startsWithInlineHook)
-        {
-            for (std::size_t pad = 1u; pad < hookResumeIndex; ++pad)
-            {
-                kept.push_back(lines[pad]);
-            }
-            prevWasCallOrTerm = false;
-            prevWasStrictTerm = false;
-            i = hookResumeIndex - 1u;
-            continue;
-        }
-
-        if ((isRet || isFatalTrap || isTailJump) && addr >= maxBranchTarget)
-        {
-            result.reachedEnd = true;
-            break;
-        }
-    }
-
-    if (!kept.empty())
-    {
-        const auto& last = kept.back();
-        result.endAddress =
-            last.address + static_cast<Address>(last.bytes.size());
-        result.insnAddresses.reserve(kept.size());
-        for (const auto& l : kept)
-        {
-            result.insnAddresses.push_back(l.address);
-        }
-    }
-    return result;
-}
-
-[[nodiscard]] Address FindProbableFunctionStartInImage(
-    const ModuleCodeImage& image, const Disassembler& disassembler,
-    const ParsedModuleInfo& module, Address address
-)
-{
-    if (address == 0 || image.Empty())
-    {
-        return 0;
-    }
-
-    Address lowerBound = (address > module.baseAddress + 8192u)
-                             ? (address - 8192u)
-                             : module.baseAddress;
-    if (const PeSectionInfo* sec = FindSectionInModule(module, address))
-    {
-        if (!sec->isExecutable)
-        {
-            return 0;
-        }
-        if (sec->startVa > lowerBound)
-        {
-            lowerBound = sec->startVa;
-        }
-    }
-    if (lowerBound > address)
-    {
-        return address;
-    }
-
-    const std::size_t readLen =
-        static_cast<std::size_t>(address - lowerBound) + 16u;
-    const std::vector<std::byte> buf = image.ReadBytes(lowerBound, readLen);
-    if (buf.size() <= static_cast<std::size_t>(address - lowerBound))
-    {
-        return address;
-    }
-
-    const std::size_t targetOff =
-        static_cast<std::size_t>(address - lowerBound);
-    auto byteAt = [&](std::size_t idx) noexcept -> std::uint8_t
-    { return static_cast<std::uint8_t>(buf[idx]); };
-
-    auto sliceContainsAddress = [&](Address cand) -> bool
-    {
-        const auto bounds =
-            AnalyzeFunctionInImage(image, disassembler, module, cand);
-        if (bounds.insnAddresses.empty() || address < cand ||
-            address >= bounds.endAddress)
-        {
-            return false;
-        }
-        return std::find(
-                   bounds.insnAddresses.begin(), bounds.insnAddresses.end(),
-                   address
-               ) != bounds.insnAddresses.end();
-    };
-
-    const PeExportEntry* nearestExp = nullptr;
-    for (const auto& exp : module.exports)
-    {
-        if (!exp.isForwarded && exp.va >= lowerBound && exp.va <= address &&
-            (address - exp.va) <= 0x4000u)
-        {
-            if (!nearestExp || exp.va > nearestExp->va)
-            {
-                nearestExp = &exp;
-            }
-        }
-    }
-    if (nearestExp && sliceContainsAddress(nearestExp->va))
-    {
-        return nearestExp->va;
-    }
-
-    std::vector<Address> strongCandidates;
-    std::vector<Address> alignedCandidates;
-
-    for (std::size_t i = targetOff + 1u; i > 0; --i)
-    {
-        const std::size_t off = i - 1u;
-        const Address cand = lowerBound + static_cast<Address>(off);
-        const std::uint8_t b0 = byteAt(off);
-        if (b0 == 0xCCu || b0 == 0x90u)
-        {
-            continue;
-        }
-
-        bool isKnownPrologue = false;
-        if (module.arch == Arch::X64)
-        {
-            const bool isHomeReg =
-                (off + 5u <= buf.size() && b0 == 0x48u &&
-                 byteAt(off + 1u) == 0x89u &&
-                 (byteAt(off + 2u) == 0x4Cu || byteAt(off + 2u) == 0x54u ||
-                  byteAt(off + 2u) == 0x5Cu || byteAt(off + 2u) == 0x6Cu ||
-                  byteAt(off + 2u) == 0x74u || byteAt(off + 2u) == 0x7Cu) &&
-                 byteAt(off + 3u) == 0x24u);
-            const bool isSaveFrame =
-                (off + 4u <= buf.size() &&
-                 ((b0 == 0x40u &&
-                   (byteAt(off + 1u) == 0x53u || byteAt(off + 1u) == 0x55u ||
-                    byteAt(off + 1u) == 0x56u || byteAt(off + 1u) == 0x57u)) ||
-                  (b0 == 0x48u && byteAt(off + 1u) == 0x83u &&
-                   byteAt(off + 2u) == 0xECu) ||
-                  (b0 == 0x48u && byteAt(off + 1u) == 0x8Bu &&
-                   byteAt(off + 2u) == 0xC4u)));
-            isKnownPrologue = isHomeReg || isSaveFrame;
-        }
-        else
-        {
-            const bool isPushEbpPrologue =
-                (off + 3u <= buf.size() && b0 == 0x55u &&
-                 ((byteAt(off + 1u) == 0x8Bu && byteAt(off + 2u) == 0xECu) ||
-                  (byteAt(off + 1u) == 0x89u && byteAt(off + 2u) == 0xE5u)));
-            const bool isHotpatchPrologue =
-                (off + 5u <= buf.size() && b0 == 0x8Bu &&
-                 byteAt(off + 1u) == 0xFFu && byteAt(off + 2u) == 0x55u &&
-                 byteAt(off + 3u) == 0x8Bu && byteAt(off + 4u) == 0xECu);
-            isKnownPrologue = isPushEbpPrologue || isHotpatchPrologue;
-        }
-
-        const bool realInt3Boundary =
-            (off > 0 && byteAt(off - 1u) == 0xCCu) &&
-            (((cand & 0xFu) == 0u) ||
-             (off >= 2u &&
-              (byteAt(off - 2u) == 0xCCu || byteAt(off - 2u) == 0xC3u)) ||
-             (off >= 4u && byteAt(off - 4u) == 0xC2u));
-        const bool alignedAfterTerm =
-            ((cand & 0xFu) == 0u) && off > 0 &&
-            (byteAt(off - 1u) == 0xCCu || byteAt(off - 1u) == 0x90u ||
-             byteAt(off - 1u) == 0xC3u ||
-             (off >= 3u && byteAt(off - 3u) == 0xC2u));
-
-        if (isKnownPrologue || realInt3Boundary || alignedAfterTerm)
-        {
-            strongCandidates.push_back(cand);
-        }
-        else if (off > 0 && byteAt(off - 1u) == 0xCCu)
-        {
-            alignedCandidates.push_back(cand);
-        }
-    }
-
-    for (std::size_t idx = 0; idx < strongCandidates.size() && idx < 10u; ++idx)
-    {
-        if (sliceContainsAddress(strongCandidates[idx]))
-        {
-            return strongCandidates[idx];
-        }
-    }
-    for (std::size_t idx = 0; idx < alignedCandidates.size() && idx < 8u; ++idx)
-    {
-        if (sliceContainsAddress(alignedCandidates[idx]))
-        {
-            return alignedCandidates[idx];
-        }
-    }
-
-    return address;
-}
-
-[[nodiscard]] bool OperandMatchesTarget(
-    const DetailedInsn& insn, Address target
-) noexcept
-{
-    if (insn.line.targetAddress && *insn.line.targetAddress == target)
-    {
-        return true;
-    }
-    for (const auto& op : insn.operands)
-    {
-        if (op.kind == InsnOpKind::Imm &&
-            static_cast<Address>(op.imm) == target)
-        {
-            return true;
-        }
-        if (op.kind == InsnOpKind::Mem && op.baseReg.empty() &&
-            op.indexReg.empty() && static_cast<Address>(op.disp) == target)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] std::optional<Address> VerifyStringXrefInsnAtOperand(
     const Disassembler& disassembler, const ModuleCodeImage& image,
     Address opAddr, Address targetStrVa
 )
 {
-    const ModuleMemorySlice* ownerSlice = nullptr;
     for (const auto& s : image.Slices())
     {
         if (!s.isExecutable)
@@ -616,69 +392,13 @@ struct AnalyzedFunctionBounds
         const std::uint64_t end64 = s.baseAddress + s.bytes.size();
         if (opAddr >= s.baseAddress && opAddr + 4u <= end64)
         {
-            ownerSlice = &s;
-            break;
+            const auto detailed = disassembler.VerifyInsnAtOperand(
+                s.bytes, s.baseAddress, opAddr, targetStrVa
+            );
+            return detailed ? std::optional<Address>(detailed->line.address)
+                            : std::nullopt;
         }
     }
-    if (!ownerSlice)
-    {
-        return std::nullopt;
-    }
-
-    const std::span<const std::byte> sliceSpan(ownerSlice->bytes);
-    const std::size_t immOff =
-        static_cast<std::size_t>(opAddr - ownerSlice->baseAddress);
-    const std::size_t baseBack = std::min<std::size_t>(immOff, 128u);
-    const std::size_t maxShifts =
-        (immOff < 16u) ? 1u : std::min<std::size_t>(15u, baseBack + 1u);
-
-    for (std::size_t shift = 0; shift < maxShifts; ++shift)
-    {
-        const std::size_t startOff =
-            (immOff < 16u) ? 0u : (immOff - baseBack + shift);
-        const Address startVa =
-            ownerSlice->baseAddress + static_cast<Address>(startOff);
-        const std::size_t sliceLen = std::min<std::size_t>(
-            ownerSlice->bytes.size() - startOff, (immOff - startOff) + 16u
-        );
-        const auto lines = disassembler.Disassemble(
-            sliceSpan.subspan(startOff, sliceLen), startVa, 0
-        );
-
-        for (const auto& line : lines)
-        {
-            if (line.address < opAddr &&
-                line.address + line.bytes.size() >= opAddr + 4u)
-            {
-                const std::size_t insnOff = static_cast<std::size_t>(
-                    line.address - ownerSlice->baseAddress
-                );
-                const auto detailed = disassembler.DisassembleDetailed(
-                    sliceSpan.subspan(
-                        insnOff, std::min<std::size_t>(
-                                     ownerSlice->bytes.size() - insnOff, 16u
-                                 )
-                    ),
-                    line.address, 1
-                );
-                if (detailed.empty() ||
-                    detailed.front().line.address != line.address)
-                {
-                    break;
-                }
-                if (OperandMatchesTarget(detailed.front(), targetStrVa))
-                {
-                    return line.address;
-                }
-                break;
-            }
-            if (line.address >= opAddr)
-            {
-                break;
-            }
-        }
-    }
-
     return std::nullopt;
 }
 
@@ -908,11 +628,12 @@ struct AnalyzedFunctionBounds
         {
             continue;
         }
+        const ModuleCodeImageSource imageSource(image);
         const Address fnVa =
             boundsResolver
                 ? boundsResolver->FindProbableFunctionStartVa(*insnVa)
-                : FindProbableFunctionStartInImage(
-                      image, disassembler, module, *insnVa
+                : FunctionAnalyzer::FindProbableFunctionStart(
+                      imageSource, disassembler, &module, module.arch, *insnVa
                   );
         Rva rva = 0;
         if (fnVa != 0 && IsRvaInModule(fnVa, module, rva) &&
@@ -977,6 +698,627 @@ struct AnalyzedFunctionBounds
 }
 
 }  // namespace
+
+std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
+    const IMemorySource& memory, const Disassembler& disassembler,
+    const ParsedModuleInfo* module, Arch arch,
+    std::span<const DecodedInsn> contextWindow, std::size_t jmpIndex,
+    Address boundLo, Address boundHi
+)
+{
+    if (jmpIndex >= contextWindow.size())
+    {
+        return std::nullopt;
+    }
+
+    const DecodedInsn& jmpInsn = contextWindow[jmpIndex];
+    if (jmpInsn.mnemonic != "jmp")
+    {
+        return std::nullopt;
+    }
+
+    if (jmpInsn.jumpTableAddress)
+    {
+        const std::uint8_t entrySize = (arch == Arch::X64) ? 8u : 4u;
+        return ValidateJumpTableEntries(
+            memory, module, *jmpInsn.jumpTableAddress, entrySize, 0u, false,
+            boundLo, boundHi
+        );
+    }
+
+    if (arch != Arch::X64 || jmpInsn.targetAddress.has_value() ||
+        jmpInsn.targetIsIndirect)
+    {
+        return std::nullopt;
+    }
+
+    const Address jmpEnd =
+        jmpInsn.address + static_cast<Address>(jmpInsn.bytes.size());
+    const Address probeBase =
+        (jmpInsn.address > boundLo + 64u) ? (jmpInsn.address - 64u) : boundLo;
+    if (jmpEnd <= probeBase)
+    {
+        return std::nullopt;
+    }
+
+    const std::vector<std::byte> buf = memory.ReadMemory(
+        probeBase, static_cast<std::size_t>(jmpEnd - probeBase)
+    );
+    if (buf.empty())
+    {
+        return std::nullopt;
+    }
+
+    const Address alignedStart =
+        disassembler.FindAlignedBackwardStart(buf, probeBase, jmpInsn.address);
+    const std::size_t startOff =
+        (alignedStart >= probeBase && alignedStart <= jmpInsn.address)
+            ? static_cast<std::size_t>(alignedStart - probeBase)
+            : 0u;
+    const auto detailed = disassembler.DisassembleDetailed(
+        std::span<const std::byte>(buf).subspan(startOff),
+        probeBase + static_cast<Address>(startOff), 24u
+    );
+    if (detailed.empty() || detailed.back().line.address != jmpInsn.address)
+    {
+        return std::nullopt;
+    }
+
+    const DetailedInsn& lastJmp = detailed.back();
+    if (!lastJmp.isUncondJump || lastJmp.operands.size() != 1u ||
+        lastJmp.operands[0].kind != InsnOpKind::Reg)
+    {
+        return std::nullopt;
+    }
+
+    std::size_t loadIdx = detailed.size();
+    InsnOperand tableMemOp{};
+    const std::size_t minScan =
+        (detailed.size() > 9u) ? (detailed.size() - 9u) : 0u;
+    for (std::size_t k = detailed.size() - 1u; k > minScan; --k)
+    {
+        const DetailedInsn& insn = detailed[k - 1u];
+        if ((insn.line.mnemonic == "mov" || insn.line.mnemonic == "movsxd") &&
+            insn.operands.size() == 2u &&
+            insn.operands[1].kind == InsnOpKind::Mem &&
+            insn.operands[1].scale == 4 && !insn.operands[1].indexReg.empty() &&
+            !insn.operands[1].baseReg.empty())
+        {
+            loadIdx = k - 1u;
+            tableMemOp = insn.operands[1];
+            break;
+        }
+    }
+    if (loadIdx >= detailed.size())
+    {
+        return std::nullopt;
+    }
+
+    const std::string_view baseReg64 = CanonicalReg64Name(tableMemOp.baseReg);
+    std::optional<Address> leaTarget;
+    for (std::size_t k = loadIdx; k > minScan; --k)
+    {
+        const DetailedInsn& insn = detailed[k - 1u];
+        if (insn.line.mnemonic == "lea" && insn.operands.size() == 2u &&
+            insn.operands[0].kind == InsnOpKind::Reg &&
+            CanonicalReg64Name(insn.operands[0].regName) == baseReg64 &&
+            insn.line.targetAddress)
+        {
+            leaTarget = *insn.line.targetAddress;
+            break;
+        }
+    }
+
+    if (leaTarget)
+    {
+        if (tableMemOp.disp != 0)
+        {
+            const std::int64_t tableSigned =
+                static_cast<std::int64_t>(*leaTarget) + tableMemOp.disp;
+            if (tableSigned > 0)
+            {
+                if (auto res = ValidateJumpTableEntries(
+                        memory, module, static_cast<Address>(tableSigned), 4u,
+                        *leaTarget, false, boundLo, boundHi
+                    ))
+                {
+                    return res;
+                }
+            }
+        }
+        else
+        {
+            if (auto res = ValidateJumpTableEntries(
+                    memory, module, *leaTarget, 4u, *leaTarget, true, boundLo,
+                    boundHi
+                ))
+            {
+                return res;
+            }
+            if (module && *leaTarget >= module->baseAddress)
+            {
+                if (auto res = ValidateJumpTableEntries(
+                        memory, module, *leaTarget, 4u, module->baseAddress,
+                        false, boundLo, boundHi
+                    ))
+                {
+                    return res;
+                }
+            }
+        }
+    }
+
+    if (module && tableMemOp.disp >= 0x1000LL &&
+        static_cast<std::uint64_t>(tableMemOp.disp) < module->size)
+    {
+        const Address candidateTableVa =
+            module->baseAddress + static_cast<Rva>(tableMemOp.disp);
+        if (auto res = ValidateJumpTableEntries(
+                memory, module, candidateTableVa, 4u, module->baseAddress,
+                false, boundLo, boundHi
+            ))
+        {
+            return res;
+        }
+    }
+
+    return std::nullopt;
+}
+
+AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
+    const IMemorySource& memory, const Disassembler& disassembler,
+    const ParsedModuleInfo* module, Arch arch, Address startAddr,
+    FunctionAnalysisOptions options
+)
+{
+    AnalyzedFunctionResult result;
+    result.startAddress = startAddr;
+    if (startAddr == 0)
+    {
+        return result;
+    }
+
+    const Address maxUser = MaxUserAddress(arch);
+    Address upperLimit = startAddr + options.maxFunctionBytes;
+    if (upperLimit < startAddr || upperLimit > maxUser)
+    {
+        upperLimit = maxUser;
+    }
+    if (module)
+    {
+        if (const PeSectionInfo* sec = FindSectionInModule(*module, startAddr))
+        {
+            const std::uint64_t secEnd64 =
+                sec->startVa + std::max(sec->virtualSize, sec->rawSize);
+            const Address secEnd = (secEnd64 > maxUser) ? maxUser : secEnd64;
+            if (secEnd > startAddr && secEnd < upperLimit)
+            {
+                upperLimit = secEnd;
+            }
+        }
+    }
+    if (options.upperOverride > startAddr && options.upperOverride < upperLimit)
+    {
+        upperLimit = options.upperOverride;
+    }
+
+    Address cursor = startAddr;
+    Address maxBranchTarget = startAddr;
+    bool prevWasCallOrTerm = false;
+    bool prevWasStrictTerm = false;
+    bool startsWithInlineHook = false;
+    std::size_t consecutiveZeroAdd = 0u;
+    std::size_t consecutiveInt3 = 0u;
+
+    while (cursor < upperLimit && result.lines.size() < options.maxInstructions)
+    {
+        const std::size_t remainingBudget =
+            static_cast<std::size_t>(upperLimit - cursor);
+        const std::size_t chunkReadSize =
+            std::min(kFunctionChunkBytes, remainingBudget);
+        if (chunkReadSize == 0u)
+        {
+            break;
+        }
+
+        const std::vector<std::byte> codeBuf =
+            memory.ReadMemory(cursor, chunkReadSize);
+        if (codeBuf.empty())
+        {
+            break;
+        }
+
+        const std::size_t remainingInsnBudget =
+            options.maxInstructions - result.lines.size();
+        auto chunkLines =
+            disassembler.Disassemble(codeBuf, cursor, remainingInsnBudget);
+        if (chunkLines.empty())
+        {
+            break;
+        }
+
+        std::size_t hookResumeIndex = 0u;
+        if (result.lines.empty())
+        {
+            startsWithInlineHook = IsInlineHookEntry(
+                chunkLines, startAddr, options.maxFunctionBytes, arch,
+                hookResumeIndex
+            );
+        }
+
+        const bool keepTailOverlap = (codeBuf.size() == chunkReadSize) &&
+                                     (remainingBudget > chunkReadSize);
+        const Address safeChunkLimit =
+            keepTailOverlap
+                ? (cursor + static_cast<Address>(chunkReadSize - 16u))
+                : 0u;
+
+        bool stopAnalysis = false;
+        for (std::size_t i = 0; i < chunkLines.size(); ++i)
+        {
+            auto& line = chunkLines[i];
+            if (keepTailOverlap && !result.lines.empty() &&
+                line.address >= safeChunkLimit)
+            {
+                break;
+            }
+            if (options.upperOverride > startAddr &&
+                line.address >= options.upperOverride)
+            {
+                result.reachedEnd = true;
+                stopAnalysis = true;
+                break;
+            }
+
+            if (line.bytes.size() == 2u && line.bytes[0] == 0 &&
+                line.bytes[1] == 0)
+            {
+                ++consecutiveZeroAdd;
+                if (consecutiveZeroAdd >= 6u && !result.lines.empty())
+                {
+                    for (std::size_t k = 1u;
+                         k < consecutiveZeroAdd && !result.lines.empty(); ++k)
+                    {
+                        result.lines.pop_back();
+                    }
+                    result.reachedEnd = true;
+                    stopAnalysis = true;
+                    break;
+                }
+            }
+            else
+            {
+                consecutiveZeroAdd = 0u;
+            }
+
+            if (line.mnemonic == "int3")
+            {
+                ++consecutiveInt3;
+                const std::size_t minSafeLines =
+                    startsWithInlineHook ? (hookResumeIndex + 1u) : 2u;
+                if (consecutiveInt3 >= 2u &&
+                    result.lines.size() >= minSafeLines &&
+                    (line.address >= maxBranchTarget || prevWasStrictTerm))
+                {
+                    for (std::size_t k = 1u;
+                         k < consecutiveInt3 && !result.lines.empty(); ++k)
+                    {
+                        result.lines.pop_back();
+                    }
+                    result.reachedEnd = true;
+                    stopAnalysis = true;
+                    break;
+                }
+            }
+            else
+            {
+                consecutiveInt3 = 0u;
+            }
+
+            if ((line.mnemonic == "int3" || line.mnemonic == "nop") &&
+                !result.lines.empty() && line.address >= maxBranchTarget &&
+                prevWasCallOrTerm)
+            {
+                result.reachedEnd = true;
+                stopAnalysis = true;
+                break;
+            }
+
+            if (i > 0 && !result.lines.empty() &&
+                line.address >= maxBranchTarget && prevWasCallOrTerm &&
+                IsFreshFunctionPrologue(chunkLines, i, arch))
+            {
+                result.reachedEnd = true;
+                stopAnalysis = true;
+                break;
+            }
+
+            if (!line.mnemonic.empty() && line.mnemonic[0] == 'j' &&
+                !line.targetIsIndirect && line.targetAddress)
+            {
+                const Address target = *line.targetAddress;
+                if (target >= startAddr && target < upperLimit &&
+                    target > maxBranchTarget)
+                {
+                    maxBranchTarget = target;
+                }
+            }
+
+            bool hasJumpTableTargets = false;
+            if (line.mnemonic == "jmp")
+            {
+                if (const auto jt = TryResolveJumpTable(
+                        memory, disassembler, module, arch, chunkLines, i,
+                        startAddr, upperLimit
+                    ))
+                {
+                    hasJumpTableTargets = true;
+                    for (const Address target : jt->targets)
+                    {
+                        if (target > maxBranchTarget)
+                        {
+                            maxBranchTarget = target;
+                        }
+                    }
+                }
+            }
+
+            const bool isRet =
+                (line.mnemonic == "ret" || line.mnemonic == "retn" ||
+                 line.mnemonic == "retf");
+            const bool isFatalTrap =
+                (line.mnemonic == "ud2" || line.mnemonic == "hlt" ||
+                 (line.mnemonic == "int" && line.operands == "0x29"));
+            const bool isUncondJmp = (line.mnemonic == "jmp");
+            const bool isTailJump =
+                isUncondJmp && !hasJumpTableTargets &&
+                (!line.targetAddress || *line.targetAddress < startAddr ||
+                 *line.targetAddress >= upperLimit);
+
+            prevWasCallOrTerm =
+                (line.mnemonic == "call" || isRet || isFatalTrap ||
+                 isUncondJmp);
+            if (line.mnemonic != "int3")
+            {
+                prevWasStrictTerm = (isRet || isFatalTrap || isUncondJmp);
+            }
+
+            const Address addr = line.address;
+            const bool isFirstInsn = result.lines.empty();
+            result.lines.push_back(std::move(line));
+
+            if (isFirstInsn && startsWithInlineHook)
+            {
+                for (std::size_t pad = 1u; pad < hookResumeIndex; ++pad)
+                {
+                    result.lines.push_back(std::move(chunkLines[pad]));
+                }
+                prevWasCallOrTerm = false;
+                prevWasStrictTerm = false;
+                i = hookResumeIndex - 1u;
+                continue;
+            }
+
+            if ((isRet || isFatalTrap || isTailJump) && addr >= maxBranchTarget)
+            {
+                result.reachedEnd = true;
+                stopAnalysis = true;
+                break;
+            }
+        }
+
+        if (stopAnalysis)
+        {
+            break;
+        }
+
+        const auto& lastChunkLine = result.lines.back();
+        const Address nextCursor =
+            lastChunkLine.address +
+            static_cast<Address>(lastChunkLine.bytes.size());
+        if (nextCursor <= cursor)
+        {
+            break;
+        }
+        cursor = nextCursor;
+
+        if (options.upperOverride > startAddr &&
+            cursor >= options.upperOverride)
+        {
+            result.reachedEnd = true;
+            break;
+        }
+
+        if (codeBuf.size() < chunkReadSize)
+        {
+            break;
+        }
+    }
+
+    if (!result.lines.empty())
+    {
+        const auto& last = result.lines.back();
+        result.endAddress =
+            last.address + static_cast<Address>(last.bytes.size());
+    }
+    return result;
+}
+
+Address FunctionAnalyzer::FindProbableFunctionStart(
+    const IMemorySource& memory, const Disassembler& disassembler,
+    const ParsedModuleInfo* module, Arch arch, Address address
+)
+{
+    if (address == 0)
+    {
+        return 0;
+    }
+
+    Address lowerBound = (address > 8192u) ? (address - 8192u) : 0x10000u;
+    if (module)
+    {
+        if (module->baseAddress > lowerBound)
+        {
+            lowerBound = module->baseAddress;
+        }
+        if (const PeSectionInfo* sec = FindSectionInModule(*module, address))
+        {
+            if (!sec->isExecutable)
+            {
+                return 0;
+            }
+            if (sec->startVa > lowerBound)
+            {
+                lowerBound = sec->startVa;
+            }
+        }
+    }
+    if (lowerBound > address)
+    {
+        return address;
+    }
+
+    const std::size_t readLen =
+        static_cast<std::size_t>(address - lowerBound) + 16u;
+    const std::vector<std::byte> buf = memory.ReadMemory(lowerBound, readLen);
+    if (buf.size() <= static_cast<std::size_t>(address - lowerBound))
+    {
+        return address;
+    }
+
+    const std::size_t targetOff =
+        static_cast<std::size_t>(address - lowerBound);
+    auto byteAt = [&](std::size_t idx) noexcept -> std::uint8_t
+    { return static_cast<std::uint8_t>(buf[idx]); };
+
+    auto sliceContainsAddress = [&](Address cand) -> bool
+    {
+        const auto slice =
+            AnalyzeFunction(memory, disassembler, module, arch, cand);
+        if (slice.lines.empty() || address < slice.startAddress ||
+            address >= slice.endAddress)
+        {
+            return false;
+        }
+        return std::any_of(
+            slice.lines.begin(), slice.lines.end(),
+            [address](const DecodedInsn& l) { return l.address == address; }
+        );
+    };
+
+    if (module)
+    {
+        const PeExportEntry* nearestExp = nullptr;
+        for (const auto& exp : module->exports)
+        {
+            if (!exp.isForwarded && exp.va >= lowerBound && exp.va <= address &&
+                (address - exp.va) <= 0x4000u)
+            {
+                if (!nearestExp || exp.va > nearestExp->va)
+                {
+                    nearestExp = &exp;
+                }
+            }
+        }
+        if (nearestExp && sliceContainsAddress(nearestExp->va))
+        {
+            return nearestExp->va;
+        }
+    }
+
+    std::vector<Address> strongCandidates;
+    std::vector<Address> alignedCandidates;
+
+    for (std::size_t i = targetOff + 1u; i > 0; --i)
+    {
+        const std::size_t off = i - 1u;
+        const Address cand = lowerBound + static_cast<Address>(off);
+        const std::uint8_t b0 = byteAt(off);
+        if (b0 == 0xCCu || b0 == 0x90u)
+        {
+            continue;
+        }
+
+        bool isKnownPrologue = false;
+        if (arch == Arch::X64)
+        {
+            const bool isHomeReg =
+                (off + 5u <= buf.size() && b0 == 0x48u &&
+                 byteAt(off + 1u) == 0x89u &&
+                 (byteAt(off + 2u) == 0x4Cu || byteAt(off + 2u) == 0x54u ||
+                  byteAt(off + 2u) == 0x5Cu || byteAt(off + 2u) == 0x6Cu ||
+                  byteAt(off + 2u) == 0x74u || byteAt(off + 2u) == 0x7Cu) &&
+                 byteAt(off + 3u) == 0x24u);
+            const bool isSaveFrame =
+                (off + 4u <= buf.size() &&
+                 ((b0 == 0x40u &&
+                   (byteAt(off + 1u) == 0x53u || byteAt(off + 1u) == 0x55u ||
+                    byteAt(off + 1u) == 0x56u || byteAt(off + 1u) == 0x57u)) ||
+                  (b0 == 0x48u &&
+                   (byteAt(off + 1u) == 0x83u || byteAt(off + 1u) == 0x81u) &&
+                   byteAt(off + 2u) == 0xECu) ||
+                  (b0 == 0x48u && byteAt(off + 1u) == 0x8Bu &&
+                   byteAt(off + 2u) == 0xC4u)));
+            const bool isPlainSavePush =
+                (off + 4u <= buf.size() &&
+                 (b0 == 0x53u || b0 == 0x55u || b0 == 0x56u || b0 == 0x57u) &&
+                 byteAt(off + 1u) == 0x48u &&
+                 (byteAt(off + 2u) == 0x83u || byteAt(off + 2u) == 0x81u ||
+                  byteAt(off + 2u) == 0x8Bu));
+            isKnownPrologue = isHomeReg || isSaveFrame || isPlainSavePush;
+        }
+        else
+        {
+            const bool isPushEbpPrologue =
+                (off + 3u <= buf.size() && b0 == 0x55u &&
+                 ((byteAt(off + 1u) == 0x8Bu && byteAt(off + 2u) == 0xECu) ||
+                  (byteAt(off + 1u) == 0x89u && byteAt(off + 2u) == 0xE5u)));
+            const bool isHotpatchPrologue =
+                (off + 5u <= buf.size() && b0 == 0x8Bu &&
+                 byteAt(off + 1u) == 0xFFu && byteAt(off + 2u) == 0x55u &&
+                 byteAt(off + 3u) == 0x8Bu && byteAt(off + 4u) == 0xECu);
+            isKnownPrologue = isPushEbpPrologue || isHotpatchPrologue;
+        }
+
+        const bool realInt3Boundary =
+            (off > 0 && byteAt(off - 1u) == 0xCCu) &&
+            (((cand & 0xFu) == 0u) ||
+             (off >= 2u &&
+              (byteAt(off - 2u) == 0xCCu || byteAt(off - 2u) == 0xC3u)) ||
+             (off >= 4u && byteAt(off - 4u) == 0xC2u));
+        const bool alignedAfterTerm =
+            ((cand & 0xFu) == 0u) && off > 0 &&
+            (byteAt(off - 1u) == 0xCCu || byteAt(off - 1u) == 0x90u ||
+             byteAt(off - 1u) == 0xC3u ||
+             (off >= 3u && byteAt(off - 3u) == 0xC2u));
+
+        if (isKnownPrologue || realInt3Boundary || alignedAfterTerm)
+        {
+            strongCandidates.push_back(cand);
+        }
+        else if (off > 0 && byteAt(off - 1u) == 0xCCu)
+        {
+            alignedCandidates.push_back(cand);
+        }
+    }
+
+    for (std::size_t idx = 0; idx < strongCandidates.size() && idx < 10u; ++idx)
+    {
+        if (sliceContainsAddress(strongCandidates[idx]))
+        {
+            return strongCandidates[idx];
+        }
+    }
+    for (std::size_t idx = 0; idx < alignedCandidates.size() && idx < 8u; ++idx)
+    {
+        if (sliceContainsAddress(alignedCandidates[idx]))
+        {
+            return alignedCandidates[idx];
+        }
+    }
+
+    return address;
+}
 
 RelocationOutput SymbolRelocator::RelocateModule(
     const ParsedModuleInfo& module,
@@ -1198,10 +1540,12 @@ RelocationOutput SymbolRelocator::RelocateModule(
             }
             else
             {
+                const ModuleCodeImageSource imageSource(image);
                 const Address upperVa =
                     (nextFnRva > fnRva) ? (module.baseAddress + nextFnRva) : 0u;
-                const auto bounds = AnalyzeFunctionInImage(
-                    image, disassembler, module, fnVa, upperVa
+                const auto bounds = FunctionAnalyzer::AnalyzeFunction(
+                    imageSource, disassembler, &module, module.arch, fnVa,
+                    FunctionAnalysisOptions{.upperOverride = upperVa}
                 );
                 if (bounds.reachedEnd && bounds.endAddress > fnVa &&
                     (bounds.endAddress - module.baseAddress) <= module.size)
