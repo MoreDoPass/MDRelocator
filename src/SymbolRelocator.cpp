@@ -332,7 +332,8 @@ struct LocatorEvalResult
     std::size_t maxFunctionBytes, Arch arch, std::size_t& outResumeIndex
 ) noexcept
 {
-    if (allLines.size() < 2u || allLines[0].mnemonic != "jmp")
+    if (allLines.size() < 2u || allLines[0].mnemonic != "jmp" ||
+        allLines[0].targetIsIndirect)
     {
         return false;
     }
@@ -347,8 +348,7 @@ struct LocatorEvalResult
 
     std::size_t idx = 1u;
     std::size_t paddingBytes = 0u;
-    while (idx < allLines.size() && (allLines[idx].mnemonic == "int3" ||
-                                     allLines[idx].mnemonic == "nop"))
+    while (idx < allLines.size() && allLines[idx].mnemonic == "nop")
     {
         paddingBytes += allLines[idx].bytes.size();
         if (paddingBytes > 7u)
