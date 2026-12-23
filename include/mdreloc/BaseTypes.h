@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace mdreloc
 {
@@ -75,6 +76,20 @@ using Rva = std::uint32_t;
             break;
     }
     return "unknown";
+}
+
+[[nodiscard]] constexpr bool IsRetMnemonic(std::string_view mnemonic) noexcept
+{
+    if (mnemonic.starts_with("repz "))
+    {
+        mnemonic.remove_prefix(5);
+    }
+    else if (mnemonic.starts_with("rep "))
+    {
+        mnemonic.remove_prefix(4);
+    }
+    return mnemonic == "ret" || mnemonic == "retn" || mnemonic == "retf" ||
+           mnemonic == "iret" || mnemonic == "iretd" || mnemonic == "iretq";
 }
 
 }  // namespace mdreloc

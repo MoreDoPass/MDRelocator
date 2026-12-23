@@ -295,8 +295,7 @@ std::vector<DetailedInsn> Disassembler::DisassembleDetailed(
 
         const std::string_view mnemonic(impl_->insn->mnemonic);
         detailed.isCall = (mnemonic == "call");
-        detailed.isRet =
-            (mnemonic == "ret" || mnemonic == "retn" || mnemonic == "retf");
+        detailed.isRet = IsRetMnemonic(mnemonic);
         detailed.isUncondJump = (mnemonic == "jmp");
         detailed.isCondJump =
             (!mnemonic.empty() && mnemonic[0] == 'j' && !detailed.isUncondJump);
@@ -405,13 +404,11 @@ std::optional<TraceInsnInfo> Disassembler::DecodeTraceInsn(
     info.address = static_cast<Address>(impl_->insn->address);
     info.length = static_cast<std::uint8_t>(impl_->insn->size);
     info.isCall = (mnemonic == "call");
-    info.isRet =
-        (mnemonic == "ret" || mnemonic == "retn" || mnemonic == "retf" ||
-         mnemonic == "iret" || mnemonic == "iretd" || mnemonic == "iretq");
+    info.isRet = IsRetMnemonic(mnemonic);
     info.isUncondJump = (mnemonic == "jmp");
     info.isJump = (!mnemonic.empty() && mnemonic[0] == 'j');
     info.isCondJump = info.isJump && !info.isUncondJump;
-    info.isRep = mnemonic.starts_with("rep");
+    info.isRep = !info.isRet && mnemonic.starts_with("rep");
     info.targetAddress =
         ExtractTargetAddress(impl_->insn, impl_->arch, info.targetIsIndirect);
 

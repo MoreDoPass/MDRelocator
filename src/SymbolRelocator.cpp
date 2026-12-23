@@ -369,8 +369,7 @@ struct LocatorEvalResult
     {
         return false;
     }
-    if (nextReal.mnemonic == "jmp" || nextReal.mnemonic == "ret" ||
-        nextReal.mnemonic == "retn" || nextReal.mnemonic == "retf")
+    if (nextReal.mnemonic == "jmp" || IsRetMnemonic(nextReal.mnemonic))
     {
         return false;
     }
@@ -1068,9 +1067,7 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
                 }
             }
 
-            const bool isRet =
-                (line.mnemonic == "ret" || line.mnemonic == "retn" ||
-                 line.mnemonic == "retf");
+            const bool isRet = IsRetMnemonic(line.mnemonic);
             const bool isFatalTrap =
                 (line.mnemonic == "ud2" || line.mnemonic == "hlt" ||
                  (line.mnemonic == "int" && line.operands == "0x29"));
