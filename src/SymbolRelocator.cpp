@@ -287,10 +287,15 @@ struct LocatorEvalResult
                 return true;
             }
         }
-        if (l0.mnemonic == "mov" &&
-            l0.operands.starts_with("qword ptr [rsp + ") &&
-            (l0.operands.ends_with(", rbx") || l0.operands.ends_with(", rbp") ||
-             l0.operands.ends_with(", rsi") || l0.operands.ends_with(", rdi")))
+        if ((l0.address & 0xFu) == 0u && l0.mnemonic == "mov" &&
+            (l0.operands == "qword ptr [rsp + 8], rbx" ||
+             l0.operands == "qword ptr [rsp + 8], rbp" ||
+             l0.operands == "qword ptr [rsp + 8], rsi" ||
+             l0.operands == "qword ptr [rsp + 8], rdi" ||
+             l0.operands == "qword ptr [rsp + 0x10], rbx" ||
+             l0.operands == "qword ptr [rsp + 0x10], rbp" ||
+             l0.operands == "qword ptr [rsp + 0x10], rsi" ||
+             l0.operands == "qword ptr [rsp + 0x10], rdi"))
         {
             return true;
         }
@@ -1242,6 +1247,11 @@ Address FunctionAnalyzer::FindProbableFunctionStart(
         bool isKnownPrologue = false;
         if (arch == Arch::X64)
         {
+            const bool isAlignedCand = ((cand & 0xFu) == 0u);
+            const bool hasBoundaryBefore =
+                (off > 0 &&
+                 (byteAt(off - 1u) == 0xCCu || byteAt(off - 1u) == 0x90u ||
+                  byteAt(off - 1u) == 0xC3u));
             const bool isHomeReg =
                 (off + 5u <= buf.size() && b0 == 0x48u &&
                  byteAt(off + 1u) == 0x89u &&
@@ -1265,7 +1275,8 @@ Address FunctionAnalyzer::FindProbableFunctionStart(
                  byteAt(off + 1u) == 0x48u &&
                  (byteAt(off + 2u) == 0x83u || byteAt(off + 2u) == 0x81u ||
                   byteAt(off + 2u) == 0x8Bu));
-            isKnownPrologue = isHomeReg || isSaveFrame || isPlainSavePush;
+            isKnownPrologue = (isAlignedCand || hasBoundaryBefore) &&
+                              (isHomeReg || isSaveFrame || isPlainSavePush);
         }
         else
         {
@@ -1296,7 +1307,10 @@ Address FunctionAnalyzer::FindProbableFunctionStart(
         {
             strongCandidates.push_back(cand);
         }
-        else if (off > 0 && byteAt(off - 1u) == 0xCCu)
+        else if (
+            (off > 0 && byteAt(off - 1u) == 0xCCu) ||
+            (arch == Arch::X64 && (cand & 0xFu) == 0u && b0 == 0xE9u)
+        )
         {
             alignedCandidates.push_back(cand);
         }
