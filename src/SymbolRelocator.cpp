@@ -174,11 +174,18 @@ struct LocatorEvalResult
     {
         return "rsp";
     }
-    if (reg.size() >= 2 && reg[0] == 'r' && reg[1] >= '8' && reg[1] <= '9')
+    if (reg.size() >= 2 && reg[0] == 'r')
     {
-        if (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b')
+        const bool isR8R9 = (reg[1] >= '8' && reg[1] <= '9');
+        const bool isR10R15 =
+            (reg.size() >= 3 && reg[1] == '1' && reg[2] >= '0' &&
+             reg[2] <= '5');
+        if (isR8R9 || isR10R15)
         {
-            return reg.substr(0, reg.size() - 1u);
+            if (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b')
+            {
+                return reg.substr(0, reg.size() - 1u);
+            }
         }
     }
     return reg;
@@ -265,6 +272,124 @@ struct LocatorEvalResult
         return std::nullopt;
     }
     return res;
+}
+
+void TryPopulateIndexTable(
+    const IMemorySource& memory, std::span<const DetailedInsn> detailed,
+    std::size_t loadIdx, std::string_view baseReg64,
+    std::string_view tableIndexReg64, Address leaBase, Address boundLo,
+    Address boundHi, JumpTableScanResult& inOutResult
+)
+{
+    if (inOutResult.targets.empty() || inOutResult.targets.size() > 256u)
+    {
+        return;
+    }
+
+    const std::size_t minIdxScan = (loadIdx > 8u) ? (loadIdx - 8u) : 0u;
+    std::size_t movzxIdx = detailed.size();
+    InsnOperand idxMemOp{};
+    for (std::size_t k = loadIdx; k > minIdxScan; --k)
+    {
+        const DetailedInsn& insn = detailed[k - 1u];
+        if (insn.line.mnemonic == "movzx" && insn.operands.size() == 2u &&
+            insn.operands[0].kind == InsnOpKind::Reg &&
+            CanonicalReg64Name(insn.operands[0].regName) == tableIndexReg64 &&
+            insn.operands[1].kind == InsnOpKind::Mem &&
+            insn.operands[1].size == 1u && insn.operands[1].scale == 1 &&
+            !insn.operands[1].indexReg.empty() &&
+            CanonicalReg64Name(insn.operands[1].baseReg) == baseReg64)
+        {
+            movzxIdx = k - 1u;
+            idxMemOp = insn.operands[1];
+            break;
+        }
+    }
+    if (movzxIdx >= detailed.size())
+    {
+        return;
+    }
+
+    const std::int64_t idxAddrSigned =
+        static_cast<std::int64_t>(leaBase) + idxMemOp.disp;
+    if (idxAddrSigned <= 0)
+    {
+        return;
+    }
+    const auto idxTableVa = static_cast<Address>(idxAddrSigned);
+    if (idxTableVa < boundLo || idxTableVa >= boundHi)
+    {
+        return;
+    }
+
+    // Отслеживаем регистр индекса через mov/movsxd/movzx обратно до cmp reg,
+    // imm.
+    std::string_view rawIdxReg64 = CanonicalReg64Name(idxMemOp.indexReg);
+    std::uint32_t expectedCount = 0;
+    const std::size_t minCmpScan = (movzxIdx > 8u) ? (movzxIdx - 8u) : 0u;
+    for (std::size_t k = movzxIdx; k > minCmpScan; --k)
+    {
+        const DetailedInsn& insn = detailed[k - 1u];
+        if ((insn.line.mnemonic == "mov" || insn.line.mnemonic == "movsxd" ||
+             insn.line.mnemonic == "movzx") &&
+            insn.operands.size() == 2u &&
+            insn.operands[0].kind == InsnOpKind::Reg &&
+            insn.operands[1].kind == InsnOpKind::Reg &&
+            CanonicalReg64Name(insn.operands[0].regName) == rawIdxReg64)
+        {
+            rawIdxReg64 = CanonicalReg64Name(insn.operands[1].regName);
+            continue;
+        }
+        if (insn.line.mnemonic == "cmp" && insn.operands.size() == 2u &&
+            insn.operands[0].kind == InsnOpKind::Reg &&
+            CanonicalReg64Name(insn.operands[0].regName) == rawIdxReg64 &&
+            insn.operands[1].kind == InsnOpKind::Imm &&
+            insn.operands[1].imm > 0 && insn.operands[1].imm < 4096)
+        {
+            expectedCount =
+                static_cast<std::uint32_t>(insn.operands[1].imm) + 1u;
+            break;
+        }
+    }
+
+    const std::size_t caseCount = inOutResult.targets.size();
+    const std::size_t maxAvail = static_cast<std::size_t>(boundHi - idxTableVa);
+    if (expectedCount > 0 && expectedCount <= maxAvail)
+    {
+        const std::vector<std::byte> buf =
+            memory.ReadMemory(idxTableVa, expectedCount);
+        if (buf.size() == expectedCount)
+        {
+            const bool allValid = std::all_of(
+                buf.begin(), buf.end(), [caseCount](std::byte b) noexcept
+                { return static_cast<std::uint8_t>(b) < caseCount; }
+            );
+            if (allValid)
+            {
+                inOutResult.indexTableAddress = idxTableVa;
+                inOutResult.indexTableSize = expectedCount;
+                return;
+            }
+        }
+    }
+
+    const std::size_t probeCount = std::min<std::size_t>(maxAvail, 512u);
+    const std::vector<std::byte> buf =
+        memory.ReadMemory(idxTableVa, probeCount);
+    std::uint32_t validLen = 0;
+    for (const std::byte b : buf)
+    {
+        if (static_cast<std::uint8_t>(b) >= caseCount)
+        {
+            break;
+        }
+        ++validLen;
+    }
+    if (validLen >= caseCount)
+    {
+        inOutResult.indexTableAddress = idxTableVa;
+        inOutResult.indexTableSize = validLen;
+    }
 }
 
 [[nodiscard]] bool IsFreshFunctionPrologue(
@@ -780,7 +905,7 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
     std::size_t loadIdx = detailed.size();
     InsnOperand tableMemOp{};
     const std::size_t minScan =
-        (detailed.size() > 9u) ? (detailed.size() - 9u) : 0u;
+        (detailed.size() > 14u) ? (detailed.size() - 14u) : 0u;
     for (std::size_t k = detailed.size() - 1u; k > minScan; --k)
     {
         const DetailedInsn& insn = detailed[k - 1u];
@@ -815,6 +940,7 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
         }
     }
 
+    const std::string_view indexReg64 = CanonicalReg64Name(tableMemOp.indexReg);
     if (leaTarget)
     {
         if (tableMemOp.disp != 0)
@@ -828,6 +954,10 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
                         *leaTarget, false, boundLo, boundHi
                     ))
                 {
+                    TryPopulateIndexTable(
+                        memory, detailed, loadIdx, baseReg64, indexReg64,
+                        *leaTarget, boundLo, boundHi, *res
+                    );
                     return res;
                 }
             }
@@ -839,6 +969,10 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
                     boundHi
                 ))
             {
+                TryPopulateIndexTable(
+                    memory, detailed, loadIdx, baseReg64, indexReg64,
+                    *leaTarget, boundLo, boundHi, *res
+                );
                 return res;
             }
             if (module && *leaTarget >= module->baseAddress)
@@ -848,6 +982,10 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
                         false, boundLo, boundHi
                     ))
                 {
+                    TryPopulateIndexTable(
+                        memory, detailed, loadIdx, baseReg64, indexReg64,
+                        *leaTarget, boundLo, boundHi, *res
+                    );
                     return res;
                 }
             }

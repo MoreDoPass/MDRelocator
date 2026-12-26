@@ -40,6 +40,8 @@ struct JumpTableScanResult
     Address tableAddress{0};
     std::uint8_t entrySize{4};
     std::vector<Address> targets;
+    Address indexTableAddress{0};
+    std::uint32_t indexTableSize{0};
 };
 
 class FunctionAnalyzer

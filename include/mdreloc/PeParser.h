@@ -24,6 +24,11 @@ class PeParser
     [[nodiscard]] static const PeRuntimeFunction* FindRuntimeFunction(
         const ParsedModuleInfo& module, Rva rva
     ) noexcept;
+
+    [[nodiscard]] static bool FindLogicalFunctionRange(
+        const ParsedModuleInfo& module, Rva rva, Rva& outBeginRva,
+        Rva& outEndRva
+    ) noexcept;
 };
 
 }  // namespace mdreloc

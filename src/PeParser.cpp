@@ -1251,4 +1251,60 @@ const PeRuntimeFunction* PeParser::FindRuntimeFunction(
     return (rva >= it->beginRva && rva < it->endRva) ? &(*it) : nullptr;
 }
 
+bool PeParser::FindLogicalFunctionRange(
+    const ParsedModuleInfo& module, Rva rva, Rva& outBeginRva, Rva& outEndRva
+) noexcept
+{
+    outBeginRva = 0;
+    outEndRva = 0;
+    const PeRuntimeFunction* rf = FindRuntimeFunction(module, rva);
+    if (!rf)
+    {
+        return false;
+    }
+
+    const Rva primary = rf->primaryBeginRva;
+    const PeRuntimeFunction* anchor = rf;
+    if (rf->isChained && primary < rf->beginRva)
+    {
+        if (const PeRuntimeFunction* primaryRf =
+                FindRuntimeFunction(module, primary);
+            primaryRf && primaryRf->beginRva == primary)
+        {
+            bool contiguous = true;
+            std::uint64_t curEnd = primaryRf->endRva;
+            for (const PeRuntimeFunction* it = primaryRf + 1; it <= rf; ++it)
+            {
+                if (it->primaryBeginRva != primary ||
+                    static_cast<std::uint64_t>(it->beginRva) > curEnd + 16ull)
+                {
+                    contiguous = false;
+                    break;
+                }
+                curEnd = std::max<std::uint64_t>(curEnd, it->endRva);
+            }
+            if (contiguous)
+            {
+                anchor = primaryRf;
+            }
+        }
+    }
+
+    outBeginRva = anchor->beginRva;
+    outEndRva = anchor->endRva;
+    const PeRuntimeFunction* const endPtr =
+        module.runtimeFunctions.data() + module.runtimeFunctions.size();
+    for (const PeRuntimeFunction* it = anchor + 1; it < endPtr; ++it)
+    {
+        if (it->primaryBeginRva != primary ||
+            static_cast<std::uint64_t>(it->beginRva) >
+                static_cast<std::uint64_t>(outEndRva) + 16ull)
+        {
+            break;
+        }
+        outEndRva = std::max(outEndRva, it->endRva);
+    }
+    return true;
+}
+
 }  // namespace mdreloc
