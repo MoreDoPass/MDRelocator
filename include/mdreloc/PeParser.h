@@ -20,6 +20,10 @@ class PeParser
     static bool PopulateImports(
         const IMemorySource& memory, ParsedModuleInfo& module
     );
+
+    [[nodiscard]] static const PeRuntimeFunction* FindRuntimeFunction(
+        const ParsedModuleInfo& module, Rva rva
+    ) noexcept;
 };
 
 }  // namespace mdreloc

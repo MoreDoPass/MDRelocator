@@ -49,6 +49,14 @@ struct PeExportEntry
     bool isForwarded{false};
 };
 
+struct PeRuntimeFunction
+{
+    Rva beginRva{0};
+    Rva endRva{0};
+    Rva primaryBeginRva{0};
+    bool isChained{false};
+};
+
 struct ModuleFingerprint
 {
     std::uint32_t timeDateStamp{0};
@@ -81,6 +89,7 @@ struct ParsedModuleInfo
     std::vector<PeSectionInfo> sections;
     std::vector<PeImportEntry> imports;
     std::vector<PeExportEntry> exports;
+    std::vector<PeRuntimeFunction> runtimeFunctions;
 };
 
 }  // namespace mdreloc

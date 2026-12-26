@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,17 @@ constexpr std::uint32_t kMaxImportDescriptors = 512u;
 constexpr std::uint32_t kMaxThunksPerDll = 16384u;
 constexpr std::size_t kThunkBatchCount = 256u;
 constexpr std::size_t kMaxSymbolNameLen = 256u;
+constexpr std::size_t kMaxRuntimeFunctions = 262144u;
+constexpr std::uint32_t kMaxUnwindChainHops = 16u;
+constexpr std::uint8_t kUnwFlagChainInfo = 0x04u;
+
+struct PeRuntimeFunctionRaw
+{
+    std::uint32_t beginAddress{0};
+    std::uint32_t endAddress{0};
+    std::uint32_t unwindData{0};
+};
+static_assert(sizeof(PeRuntimeFunctionRaw) == 12u);
 
 template <typename T>
 [[nodiscard]] bool ReadMemoryStructDirect(
@@ -593,6 +605,175 @@ void ParseExports(
     }
 }
 
+[[nodiscard]] Rva ResolvePrimaryRuntimeFunctionBegin(
+    MemoryPeReader& reader, const PeRuntimeFunctionRaw& entry
+)
+{
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    Rva primaryBegin = entry.beginAddress;
+    std::uint32_t unwindRva = entry.unwindData;
+
+    for (std::uint32_t hop = 0; hop < kMaxUnwindChainHops; ++hop)
+    {
+        // На Windows x64 установленный младший бит UnwindData указывает на
+        // косвенный RUNTIME_FUNCTION.
+        std::uint32_t indirectHops = 0;
+        while ((unwindRva & 1u) != 0u && indirectHops < kMaxUnwindChainHops)
+        {
+            const Rva targetRfRva = unwindRva & ~1u;
+            PeRuntimeFunctionRaw indirect{};
+            if (targetRfRva == 0 || !reader.ReadStruct(targetRfRva, indirect) ||
+                indirect.beginAddress == 0 ||
+                indirect.endAddress <= indirect.beginAddress ||
+                indirect.endAddress > sizeOfImage)
+            {
+                return primaryBegin;
+            }
+            primaryBegin = indirect.beginAddress;
+            unwindRva = indirect.unwindData;
+            ++indirectHops;
+        }
+        if ((unwindRva & 1u) != 0u || unwindRva == 0 ||
+            unwindRva >= sizeOfImage || sizeOfImage - unwindRva < 4u)
+        {
+            break;
+        }
+
+        std::array<std::uint8_t, 4> header{};
+        if (!reader.ReadStruct(unwindRva, header))
+        {
+            break;
+        }
+
+        const std::uint8_t version = header[0] & 0x07u;
+        const auto flags = static_cast<std::uint8_t>((header[0] >> 3) & 0x1Fu);
+        if ((version != 1u && version != 2u) ||
+            (flags & kUnwFlagChainInfo) == 0u)
+        {
+            break;
+        }
+
+        const std::uint32_t countOfCodes = header[2];
+        const std::uint32_t alignedCodesBytes =
+            ((countOfCodes + 1u) & ~1u) * 2u;
+        const std::uint64_t chainRfRva64 =
+            static_cast<std::uint64_t>(unwindRva) + 4u + alignedCodesBytes;
+        if (chainRfRva64 + sizeof(PeRuntimeFunctionRaw) > sizeOfImage)
+        {
+            break;
+        }
+
+        PeRuntimeFunctionRaw chained{};
+        if (!reader.ReadStruct(static_cast<Rva>(chainRfRva64), chained) ||
+            chained.beginAddress == 0 ||
+            chained.endAddress <= chained.beginAddress ||
+            chained.endAddress > sizeOfImage ||
+            chained.beginAddress == primaryBegin ||
+            chained.beginAddress == entry.beginAddress)
+        {
+            break;
+        }
+
+        primaryBegin = chained.beginAddress;
+        unwindRva = chained.unwindData;
+    }
+
+    return primaryBegin;
+}
+
+void ParseRuntimeFunctions(
+    MemoryPeReader& reader, const IMAGE_DATA_DIRECTORY& dir,
+    ParsedModuleInfo& outMod
+)
+{
+    const std::uint32_t sizeOfImage = reader.SizeOfImage();
+    if (outMod.arch != Arch::X64 || dir.VirtualAddress == 0 ||
+        dir.Size < sizeof(PeRuntimeFunctionRaw) ||
+        dir.VirtualAddress >= sizeOfImage)
+    {
+        return;
+    }
+
+    const std::size_t maxAvail =
+        static_cast<std::size_t>(sizeOfImage - dir.VirtualAddress);
+    const std::size_t clampedBytes = std::min<std::size_t>(dir.Size, maxAvail);
+    const std::size_t count = std::min<std::size_t>(
+        clampedBytes / sizeof(PeRuntimeFunctionRaw), kMaxRuntimeFunctions
+    );
+    if (count == 0)
+    {
+        return;
+    }
+
+    std::vector<std::byte> scratch;
+    std::span<const std::byte> view;
+    if (!reader.ReadBytes(
+            dir.VirtualAddress, count * sizeof(PeRuntimeFunctionRaw), scratch,
+            view
+        ))
+    {
+        return;
+    }
+
+    const std::size_t actualCount = view.size() / sizeof(PeRuntimeFunctionRaw);
+    outMod.runtimeFunctions.reserve(actualCount);
+
+    for (std::size_t i = 0; i < actualCount; ++i)
+    {
+        PeRuntimeFunctionRaw raw{};
+        std::memcpy(
+            &raw, view.data() + i * sizeof(PeRuntimeFunctionRaw), sizeof(raw)
+        );
+        if (raw.beginAddress == 0 || raw.endAddress <= raw.beginAddress ||
+            raw.endAddress > sizeOfImage)
+        {
+            continue;
+        }
+
+        const Rva primaryBegin =
+            outMod.isSystem ? raw.beginAddress
+                            : ResolvePrimaryRuntimeFunctionBegin(reader, raw);
+        outMod.runtimeFunctions.push_back(
+            PeRuntimeFunction{
+                .beginRva = raw.beginAddress,
+                .endRva = raw.endAddress,
+                .primaryBeginRva = primaryBegin,
+                .isChained = (primaryBegin != raw.beginAddress)
+            }
+        );
+    }
+
+    std::sort(
+        outMod.runtimeFunctions.begin(), outMod.runtimeFunctions.end(),
+        [](const PeRuntimeFunction& a, const PeRuntimeFunction& b) noexcept
+        {
+            if (a.beginRva != b.beginRva)
+            {
+                return a.beginRva < b.beginRva;
+            }
+            return a.endRva > b.endRva;
+        }
+    );
+
+    std::size_t writeIdx = 0;
+    for (std::size_t readIdx = 0; readIdx < outMod.runtimeFunctions.size();
+         ++readIdx)
+    {
+        if (writeIdx > 0 && outMod.runtimeFunctions[writeIdx - 1u].beginRva ==
+                                outMod.runtimeFunctions[readIdx].beginRva)
+        {
+            continue;
+        }
+        if (writeIdx != readIdx)
+        {
+            outMod.runtimeFunctions[writeIdx] =
+                outMod.runtimeFunctions[readIdx];
+        }
+        ++writeIdx;
+    }
+    outMod.runtimeFunctions.resize(writeIdx);
+}
+
 template <typename ThunkT, std::uint64_t OrdinalFlag>
 void ParseThunkChainImpl(
     MemoryPeReader& reader, const std::string& dllName, Rva iatRva, Rva intRva,
@@ -999,6 +1180,13 @@ ParsedModuleInfo PeParser::ParseFromMemory(
         ParseExports(reader, nt.dataDirs[IMAGE_DIRECTORY_ENTRY_EXPORT], result);
     }
 
+    if (nt.arch == Arch::X64 && IMAGE_DIRECTORY_ENTRY_EXCEPTION < nt.dirCount)
+    {
+        ParseRuntimeFunctions(
+            reader, nt.dataDirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION], result
+        );
+    }
+
     const bool hasImportDir =
         (IMAGE_DIRECTORY_ENTRY_IMPORT < nt.dirCount &&
          nt.dataDirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) ||
@@ -1038,6 +1226,29 @@ bool PeParser::PopulateImports(
     ParseAllImportDirs(reader, nt, module.imports);
     module.importsParsed = true;
     return true;
+}
+
+const PeRuntimeFunction* PeParser::FindRuntimeFunction(
+    const ParsedModuleInfo& module, Rva rva
+) noexcept
+{
+    if (module.runtimeFunctions.empty())
+    {
+        return nullptr;
+    }
+
+    auto it = std::upper_bound(
+        module.runtimeFunctions.begin(), module.runtimeFunctions.end(), rva,
+        [](Rva targetRva, const PeRuntimeFunction& rf) noexcept
+        { return targetRva < rf.beginRva; }
+    );
+    if (it == module.runtimeFunctions.begin())
+    {
+        return nullptr;
+    }
+    --it;
+
+    return (rva >= it->beginRva && rva < it->endRva) ? &(*it) : nullptr;
 }
 
 }  // namespace mdreloc

@@ -24,6 +24,7 @@ struct FunctionAnalysisOptions
     Address upperOverride{0};
     std::size_t maxFunctionBytes{65536u};
     std::size_t maxInstructions{16384u};
+    bool exactBounds{false};
 };
 
 struct AnalyzedFunctionResult

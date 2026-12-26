@@ -13,6 +13,7 @@
 #include "mdreloc/Disassembler.h"
 #include "mdreloc/IMemorySource.h"
 #include "mdreloc/PatternScanner.h"
+#include "mdreloc/PeParser.h"
 #include "mdreloc/PeTypes.h"
 
 namespace mdreloc
@@ -348,10 +349,11 @@ struct LocatorEvalResult
 
     std::size_t idx = 1u;
     std::size_t paddingBytes = 0u;
-    while (idx < allLines.size() && allLines[idx].mnemonic == "nop")
+    while (idx < allLines.size() && (allLines[idx].mnemonic == "nop" ||
+                                     allLines[idx].mnemonic == "int3"))
     {
         paddingBytes += allLines[idx].bytes.size();
-        if (paddingBytes > 7u)
+        if (paddingBytes > 15u)
         {
             return false;
         }
@@ -882,8 +884,13 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
         return result;
     }
 
+    constexpr std::size_t kMaxExactFunctionBytes = 1024u * 1024u;
+    const std::size_t effectiveMaxBytes =
+        options.exactBounds
+            ? std::max(options.maxFunctionBytes, kMaxExactFunctionBytes)
+            : options.maxFunctionBytes;
     const Address maxUser = MaxUserAddress(arch);
-    Address upperLimit = startAddr + options.maxFunctionBytes;
+    Address upperLimit = startAddr + effectiveMaxBytes;
     if (upperLimit < startAddr || upperLimit > maxUser)
     {
         upperLimit = maxUser;
@@ -942,7 +949,7 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
         }
 
         std::size_t hookResumeIndex = 0u;
-        if (result.lines.empty())
+        if (!options.exactBounds && result.lines.empty())
         {
             startsWithInlineHook = IsInlineHookEntry(
                 chunkLines, startAddr, options.maxFunctionBytes, arch,
@@ -972,6 +979,12 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
                 result.reachedEnd = true;
                 stopAnalysis = true;
                 break;
+            }
+
+            if (options.exactBounds)
+            {
+                result.lines.push_back(std::move(line));
+                continue;
             }
 
             if (line.bytes.size() == 2u && line.bytes[0] == 0 &&
@@ -1156,6 +1169,17 @@ Address FunctionAnalyzer::FindProbableFunctionStart(
         return 0;
     }
 
+    if (module && module->arch == Arch::X64 && address >= module->baseAddress &&
+        (address - module->baseAddress) < module->size)
+    {
+        const auto addrRva = static_cast<Rva>(address - module->baseAddress);
+        if (const PeRuntimeFunction* rt =
+                PeParser::FindRuntimeFunction(*module, addrRva))
+        {
+            return module->baseAddress + rt->primaryBeginRva;
+        }
+    }
+
     Address lowerBound = (address > 8192u) ? (address - 8192u) : 0x10000u;
     if (module)
     {
@@ -1313,12 +1337,44 @@ Address FunctionAnalyzer::FindProbableFunctionStart(
         }
     }
 
+    auto isX64SubRspCandidate = [&](Address cand) noexcept -> bool
+    {
+        if (arch != Arch::X64 || cand < lowerBound)
+        {
+            return false;
+        }
+        const std::size_t off = static_cast<std::size_t>(cand - lowerBound);
+        return off + 3u <= buf.size() && byteAt(off) == 0x48u &&
+               (byteAt(off + 1u) == 0x83u || byteAt(off + 1u) == 0x81u) &&
+               byteAt(off + 2u) == 0xECu;
+    };
+
     for (std::size_t idx = 0; idx < strongCandidates.size() && idx < 10u; ++idx)
     {
-        if (sliceContainsAddress(strongCandidates[idx]))
+        const Address cand = strongCandidates[idx];
+        if (!sliceContainsAddress(cand))
         {
-            return strongCandidates[idx];
+            continue;
         }
+        if (isX64SubRspCandidate(cand))
+        {
+            Address outermost = cand;
+            for (std::size_t back = idx + 1u;
+                 back < strongCandidates.size() && back < 10u; ++back)
+            {
+                const Address earlier = strongCandidates[back];
+                if (cand - earlier > 32u)
+                {
+                    break;
+                }
+                if (sliceContainsAddress(earlier))
+                {
+                    outermost = earlier;
+                }
+            }
+            return outermost;
+        }
+        return cand;
     }
     for (std::size_t idx = 0; idx < alignedCandidates.size() && idx < 8u; ++idx)
     {
