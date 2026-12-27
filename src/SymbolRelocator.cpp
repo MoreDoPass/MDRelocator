@@ -866,7 +866,7 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
     const Address jmpEnd =
         jmpInsn.address + static_cast<Address>(jmpInsn.bytes.size());
     const Address probeBase =
-        (jmpInsn.address > boundLo + 64u) ? (jmpInsn.address - 64u) : boundLo;
+        (jmpInsn.address > boundLo + 256u) ? (jmpInsn.address - 256u) : boundLo;
     if (jmpEnd <= probeBase)
     {
         return std::nullopt;
@@ -888,7 +888,7 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
             : 0u;
     const auto detailed = disassembler.DisassembleDetailed(
         std::span<const std::byte>(buf).subspan(startOff),
-        probeBase + static_cast<Address>(startOff), 24u
+        probeBase + static_cast<Address>(startOff), 128u
     );
     if (detailed.empty() || detailed.back().line.address != jmpInsn.address)
     {
@@ -905,7 +905,7 @@ std::optional<JumpTableScanResult> FunctionAnalyzer::TryResolveJumpTable(
     std::size_t loadIdx = detailed.size();
     InsnOperand tableMemOp{};
     const std::size_t minScan =
-        (detailed.size() > 14u) ? (detailed.size() - 14u) : 0u;
+        (detailed.size() > 32u) ? (detailed.size() - 32u) : 0u;
     for (std::size_t k = detailed.size() - 1u; k > minScan; --k)
     {
         const DetailedInsn& insn = detailed[k - 1u];
@@ -1153,7 +1153,7 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
                     startsWithInlineHook ? (hookResumeIndex + 1u) : 2u;
                 if (consecutiveInt3 >= 2u &&
                     result.lines.size() >= minSafeLines &&
-                    (line.address >= maxBranchTarget || prevWasStrictTerm))
+                    line.address >= maxBranchTarget)
                 {
                     for (std::size_t k = 1u;
                          k < consecutiveInt3 && !result.lines.empty(); ++k)
