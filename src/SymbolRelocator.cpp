@@ -454,8 +454,9 @@ void TryPopulateIndexTable(
 }
 
 [[nodiscard]] bool IsInlineHookEntry(
-    std::span<const DecodedInsn> allLines, Address startAddr,
-    std::size_t maxFunctionBytes, Arch arch, std::size_t& outResumeIndex
+    std::span<const DecodedInsn> allLines, const ParsedModuleInfo* module,
+    Address startAddr, std::size_t maxFunctionBytes, Arch arch,
+    std::size_t& outResumeIndex
 ) noexcept
 {
     if (allLines.size() < 2u || allLines[0].mnemonic != "jmp" ||
@@ -474,8 +475,7 @@ void TryPopulateIndexTable(
 
     std::size_t idx = 1u;
     std::size_t paddingBytes = 0u;
-    while (idx < allLines.size() && (allLines[idx].mnemonic == "nop" ||
-                                     allLines[idx].mnemonic == "int3"))
+    while (idx < allLines.size() && allLines[idx].mnemonic == "nop")
     {
         paddingBytes += allLines[idx].bytes.size();
         if (paddingBytes > 15u)
@@ -485,9 +485,23 @@ void TryPopulateIndexTable(
         ++idx;
     }
 
-    if (idx >= allLines.size())
+    if (idx >= allLines.size() || allLines[idx].mnemonic == "int3")
     {
         return false;
+    }
+
+    if (module && module->arch == Arch::X64 &&
+        allLines[idx].address >= module->baseAddress &&
+        (allLines[idx].address - module->baseAddress) < module->size)
+    {
+        const auto nextRva =
+            static_cast<Rva>(allLines[idx].address - module->baseAddress);
+        if (const PeRuntimeFunction* rf =
+                PeParser::FindRuntimeFunction(*module, nextRva);
+            rf && rf->beginRva == nextRva)
+        {
+            return false;
+        }
     }
 
     const DecodedInsn& nextReal = allLines[idx];
@@ -1090,7 +1104,7 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
         if (!options.exactBounds && result.lines.empty())
         {
             startsWithInlineHook = IsInlineHookEntry(
-                chunkLines, startAddr, options.maxFunctionBytes, arch,
+                chunkLines, module, startAddr, options.maxFunctionBytes, arch,
                 hookResumeIndex
             );
         }
@@ -1188,8 +1202,15 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
                 break;
             }
 
-            if (!line.mnemonic.empty() && line.mnemonic[0] == 'j' &&
-                !line.targetIsIndirect && line.targetAddress)
+            const bool isEntryThunkInt3 =
+                result.lines.empty() && !startsWithInlineHook &&
+                line.mnemonic == "jmp" && !line.targetIsIndirect &&
+                i + 1u < chunkLines.size() &&
+                chunkLines[i + 1u].mnemonic == "int3";
+
+            if (!isEntryThunkInt3 && !line.mnemonic.empty() &&
+                line.mnemonic[0] == 'j' && !line.targetIsIndirect &&
+                line.targetAddress)
             {
                 const Address target = *line.targetAddress;
                 if (target >= startAddr && target < upperLimit &&
@@ -1224,9 +1245,10 @@ AnalyzedFunctionResult FunctionAnalyzer::AnalyzeFunction(
                  (line.mnemonic == "int" && line.operands == "0x29"));
             const bool isUncondJmp = (line.mnemonic == "jmp");
             const bool isTailJump =
-                isUncondJmp && !hasJumpTableTargets &&
-                (!line.targetAddress || *line.targetAddress < startAddr ||
-                 *line.targetAddress >= upperLimit);
+                isEntryThunkInt3 ||
+                (isUncondJmp && !hasJumpTableTargets &&
+                 (!line.targetAddress || *line.targetAddress < startAddr ||
+                  *line.targetAddress >= upperLimit));
 
             prevWasCallOrTerm =
                 (line.mnemonic == "call" || isRet || isFatalTrap ||
